@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir, lstat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { GROUP_QUEUE_PROTOCOL, validateGroupSeal, validateGroupBatch, groupQueueRecipients, groupQueueJob, groupFileReference } from '../../protocol/src/group-queue.js';
+import { GROUP_QUEUE_PROTOCOL, validateGroupSeal, validateGroupBatch, groupQueueRecipients, groupQueueJob, groupQueueId, groupFileReference } from '../../protocol/src/group-queue.js';
 import { COURIER_PROTOCOL } from '../../protocol/src/courier-protocol.js';
 import { privateDirectory, writeAtomic, removeAtomic } from './files.js';
 import { queueLimit, UPLOAD_IDLE_MS } from './queue-quota.js';
@@ -34,7 +34,7 @@ export class DiskGroupQueue {
           !Number.isSafeInteger(r.createdAt) || !Number.isSafeInteger(r.expiresAt) || !r.receipts || typeof r.receipts !== 'object' || Array.isArray(r.receipts)) throw Error('corrupt_group_queue');
       validateGroupSeal(r.seal, Math.min(this.now(),r.seal?.body?.expiresAt-1));
       await this.verify(r.seal,'group-object',r.seal.body.author);
-      if (!r.seal.body.members.includes(r.owner) || r.expiresAt > r.seal.body.expiresAt || !/^[a-f0-9]{64}$/.test(r.digest)) throw Error('corrupt_group_queue');
+      if (!r.seal.body.members.includes(r.owner) || r.id!==groupQueueId(r.seal) || r.expiresAt !== r.seal.body.expiresAt || !/^[a-f0-9]{64}$/.test(r.digest)) throw Error('corrupt_group_queue');
       if (active(r)) {
         await this.validate(r.batch);
         if (r.batch.from !== r.owner || r.batch.id !== r.id || r.batch.expiresAt !== r.expiresAt ||

@@ -11,7 +11,7 @@ import { writeAtomic } from './files.js';
 import { DiskMailbox } from './mailbox.js';
 import { DiskAttachments } from './attachments.js';
 import { DiskGroupQueue } from './group-queue.js';
-import { GROUP_QUEUE_PROTOCOL, groupQueueRecipients, groupQueueJob, groupFileReference } from '../../protocol/src/group-queue.js';
+import { GROUP_QUEUE_PROTOCOL, groupQueueRecipients, groupQueueJob, groupFileReference, groupQueueOrder } from '../../protocol/src/group-queue.js';
 import { attachmentLimits, validAttachmentRequest } from '../../protocol/src/attachment-protocol.js';
 import { COURIER_PURPOSE, openSecret, sealSecret } from './secrets.js';
 import { COURIER_ROUTE_PROTOCOL, COURIER_ROUTE_TTL, MAX_DISCOVERED_ROUTES, validateCourierRoute } from '../../protocol/src/courier-route.js';
@@ -93,6 +93,8 @@ export class Courier {
     this.attachments = await new DiskAttachments(join(this.directory, 'attachments'), this.maxBytes, this.fileOptions).initialize();
     this.groups = await new DiskGroupQueue(join(this.directory,'group-outbox'), {address:this.address,attachments:this.attachments,
       verify:verifyCourierSignature,authorize:this.authorize,legacy:this.box,maxMessages:this.maxMessages,maxBytes:this.maxBytes}).initialize();
+    for(const r of this.groups.records.values())if(r.status==='stored'&&r.seal.body.attachment&&!this.attachments.records.get(r.seal.body.attachment.id)?.complete)
+      throw Error('corrupt_group_queue');
     for (const [id, r] of this.attachments.records) {
       if(r.job.groupObject) {
         const record=this.groups.records.get(r.job.groupObject.replaceAll('-',''));
@@ -281,7 +283,7 @@ export class Courier {
     await this.sweepQueue();
     const records = [...this.box.records.values()].filter(r => r.status === 'stored' && this.authorize(r.sender));
     const sharedJobs=[];
-    for(const record of this.groups.records.values())if(record.status==='stored'&&this.authorize(record.owner))
+    for(const record of [...this.groups.records.values()].sort((a,b)=>groupQueueOrder(a.seal).localeCompare(groupQueueOrder(b.seal))))if(record.status==='stored'&&this.authorize(record.owner))
       for(const peer of groupQueueRecipients(record.seal))if(!record.receipts[peer])sharedJobs.push(groupQueueJob(record.batch,peer));
     this.syncDiscovered(records,sharedJobs);
     if (!this.ready) return;
@@ -290,7 +292,7 @@ export class Courier {
     const allows = (route, body) => (route.name === 'lan' || !body.lanOnly) &&
       (!route.discovered || this.routeFor({body})?.body.signalingUrl === route.url);
     const deliveries=records.map(record=>({record,job:this.decode(record),stamp:record.id}));
-    for(const record of this.groups.records.values()) if(record.status==='stored'&&this.authorize(record.owner))
+    for(const record of [...this.groups.records.values()].sort((a,b)=>groupQueueOrder(a.seal).localeCompare(groupQueueOrder(b.seal)))) if(record.status==='stored'&&this.authorize(record.owner))
       for(const peer of groupQueueRecipients(record.seal)) if(!record.receipts[peer])
         deliveries.push({record,job:groupQueueJob(record.batch,peer),stamp:record.id.replaceAll('-','')+':'+peer});
     for (const route of routes) {
@@ -333,11 +335,13 @@ export class Courier {
     await this.box.sweep();
     const records = [...this.box.records.values()].filter(r => !sharedOnly && r.status === 'stored' && this.authorize(r.sender)&&(!sender||r.sender===sender))
       .filter(r => { const j = this.decode(r); return j.body.to === address && (scope === 'lan' || !j.body.lanOnly); })
-      .map(record=>({...record,job:this.decode(record)}));
-    records.push(...this.groups.deliveries(address,scope,sender).map(({record,job})=>({id:record.id.replaceAll('-',''),job})));
-    records.sort((a, b) => a.id.localeCompare(b.id));
-    const after = body.cursor ? records.findIndex(r => r.id > body.cursor) : 0;
-    if (after < 0) return { protocol: 'automesh-inbox-v1', deliveries: [], cursor: '' };
+      .map(record=>({...record,job:this.decode(record),order:'0:'+record.id}));
+    records.push(...this.groups.deliveries(address,scope,sender).map(({record,job})=>({id:record.id.replaceAll('-',''),job,order:groupQueueOrder(record.seal)})));
+    records.sort((a, b) => a.order<b.order?-1:a.order>b.order?1:0);
+    const previous=body.cursor&&this.groups.records.get(body.cursor);
+    const afterOrder=body.cursor?(previous?groupQueueOrder(previous.seal):sharedOnly?'':'0:'+body.cursor):'';
+    const after=records.findIndex(r=>r.order>afterOrder);
+    if(after<0)return {protocol:'automesh-inbox-v1',deliveries:[],cursor:''};
     const deliveries = []; let bytes = 0, cursor = '';
     for (let i = after; i < records.length; i++) {
       const record = records[i], job = record.job;
@@ -420,7 +424,7 @@ export class Courier {
     await this.attachments.sweep();
     const jobs=new Map();
     for(const r of this.box.records.values())if(r.sender===sender&&r.status==='stored')jobs.set(r.id,this.decode(r));
-    for(const r of this.attachments.records.values())if(r.job.body.from===sender&&!this.box.records.has(r.job.body.id.replaceAll('-','')))
+    for(const r of this.attachments.records.values())if(!r.job.groupObject&&r.job.body.from===sender&&!this.box.records.has(r.job.body.id.replaceAll('-','')))
       jobs.set(r.job.body.id.replaceAll('-',''),r.job);
     const entries=[...jobs].sort(([a],[b])=>a.localeCompare(b)).filter(([id])=>id>cursor);
     const page=[];let bytes=0;

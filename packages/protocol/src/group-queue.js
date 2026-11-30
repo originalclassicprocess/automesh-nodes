@@ -19,8 +19,9 @@ export function validateGroupSeal(value, now = Date.now()) {
   const b = value?.body;
   if (!signed(value) || !b || b.protocol !== GROUP_QUEUE_PROTOCOL || !courierId(b.group) || !courierId(b.message) ||
       Object.keys(value).some(k=>!['body','publicKey','signature'].includes(k)) ||
-      Object.keys(b).some(k=>!['protocol','group','message','author','hash','epoch','members','expiresAt','attachment','lanOnly'].includes(k)) ||
+      Object.keys(b).some(k=>!['protocol','group','message','author','hash','epoch','members','expiresAt','attachment','lanOnly','sequence'].includes(k)) ||
       typeof b.lanOnly!=='boolean' ||
+      !Number.isSafeInteger(b.sequence) || b.sequence<1 ||
       !isValidAccountId(b.author) || !hex(b.hash, 64) || !Number.isSafeInteger(b.epoch) || b.epoch < 1 ||
       !Array.isArray(b.members) || b.members.length < 2 || b.members.length > GROUP_QUEUE_MAX_MEMBERS ||
       new Set(b.members).size !== b.members.length || b.members.some((/** @type {string} */ id) => !isValidAccountId(id)) || !b.members.includes(b.author) ||
@@ -38,6 +39,11 @@ export const groupQueueRecipients = seal => seal.body.members.filter((/** @type 
 export function groupQueueId(seal) {
   const h = seal.body.hash;
   return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-8${h.slice(17,20)}-${h.slice(20,32)}`;
+}
+/** @param {any} seal */
+export function groupQueueOrder(seal) {
+  const b=seal.body;
+  return `1:${b.group}:${b.author}:${String(b.epoch).padStart(16,'0')}:${String(b.sequence).padStart(16,'0')}:${groupQueueId(seal)}`;
 }
 /** @param {any} batch @param {string} to */
 export function groupQueueBody(batch, to) {

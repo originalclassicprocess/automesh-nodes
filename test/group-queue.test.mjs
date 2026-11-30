@@ -15,11 +15,11 @@ afterEach(async()=>{for(const c of services.splice(0))await c.close();for(const 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const sign=async(who,purpose,body)=>({body,publicKey:who.publicKey,signature:Buffer.from(await webcrypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},who.keys.privateKey,courierBytes(purpose,body))).toString('hex')});
 async function directory(){const root=await mkdtemp(join(tmpdir(),'automesh-group-queue-'));roots.push(root);return root;}
-async function batch(node,accounts,{file=false,owner=accounts[0],expiresAt=Date.now()+60000}={}) {
+async function batch(node,accounts,{file=false,owner=accounts[0],expiresAt=Date.now()+60000,group=crypto.randomUUID(),sequence=1}={}) {
   const packet=randomBytes(256).toString('base64url'),part=file?randomBytes(80):undefined;
   const attachment=part?{protocol:ATTACHMENT_PROTOCOL,id:randomBytes(16).toString('hex'),size:64,chunks:1,chunkBytes:ATTACHMENT_CHUNK_BYTES,bytes:80,digest:hash(part)}:undefined;
-  const seal=await sign(accounts[0],'group-object',{protocol:GROUP_QUEUE_PROTOCOL,group:crypto.randomUUID(),message:crypto.randomUUID(),
-    author:accounts[0].address,hash:hash(Buffer.from(packet,'base64url')),epoch:1,members:accounts.map(a=>a.address),expiresAt,lanOnly:false,...attachment?{attachment}:{}});
+  const seal=await sign(accounts[0],'group-object',{protocol:GROUP_QUEUE_PROTOCOL,group,message:crypto.randomUUID(),
+    author:accounts[0].address,hash:hash(Buffer.from(packet,'base64url')),epoch:1,sequence,members:accounts.map(a=>a.address),expiresAt,lanOnly:false,...attachment?{attachment}:{}});
   const value={protocol:GROUP_QUEUE_PROTOCOL,courier:node.address,from:owner.address,id:groupQueueId(seal),expiresAt,packet,lanOnly:false,seal,publicKey:owner.publicKey,signatures:{}};
   for(const peer of accounts.slice(1))value.signatures[peer.address]=(await sign(owner,'job',groupQueueBody(value,peer.address))).signature;
   return {value,part,owner};
@@ -91,6 +91,43 @@ test('group objects share private-message profile quota and do not multiply it b
   // A lowered operator budget cannot evict a committed group object.
   c.groups.maxBytes=1;assert.equal((await c.groups.start(accounts[0].address,value)).status,'stored');
   await assert.rejects(c.groups.start(accounts[0].address,(await batch(c,accounts)).value),e=>e.limit==='storage');
+});
+
+test('a legitimate relay cannot shorten the author deadline or substitute network scope',async()=>{
+  const c=await courier(),accounts=await Promise.all([identity(),identity(),identity()]);
+  const {value}=await batch(c,accounts,{owner:accounts[1]});
+  for(const changes of [{expiresAt:value.expiresAt-1000},{lanOnly:true}]){
+    const changed={...value,...changes,signatures:{}};
+    for(const peer of accounts.slice(1))changed.signatures[peer.address]=(await sign(accounts[1],'job',groupQueueBody(changed,peer.address))).signature;
+    await assert.rejects(c.groups.start(accounts[1].address,changed),/invalid_group_batch/);
+  }
+  assert.equal(c.groups.records.size,0);
+});
+
+test('ordered replay pages survive ACK deletion of the previous page and exclude shared file references from private inventory',async()=>{
+  const c=await courier(),accounts=await Promise.all([identity(),identity()]),group=crypto.randomUUID(),batches=[];
+  for(let sequence=12;sequence>=1;sequence--){const {value}=await batch(c,accounts,{group,sequence});await c.groups.start(accounts[0].address,value);batches.push(value);}
+  const first=await c.inbox(accounts[1].address,{},'internet',undefined,true);
+  assert.deepEqual(first.deliveries.map(d=>d.job.body.shared.body.sequence),[1,2,3,4,5,6,7,8]);assert.ok(first.cursor);
+  for(const d of first.deliveries)await c.groups.acknowledge(accounts[1].address,d.job.body.id,await receipt(accounts[0],accounts[1],batches.find(b=>b.id===d.job.body.id)));
+  const second=await c.inbox(accounts[1].address,{cursor:first.cursor},'internet',undefined,true);
+  assert.deepEqual(second.deliveries.map(d=>d.job.body.shared.body.sequence),[9,10,11,12]);assert.equal(second.cursor,'');
+  const {value}=await batch(c,accounts,{file:true});await c.groups.start(accounts[0].address,value);
+  assert.deepEqual((await c.outbox(accounts[0].address,{})).jobs,[]);
+});
+
+test('shared delivery and chunk routes serve every original recipient without an author connection and reject outsiders',async()=>{
+  const c=await courier(),[alice,bob,charlie,eve]=await Promise.all([identity(),identity(),identity(),identity()]);
+  const {value,part}=await batch(c,[alice,bob,charlie],{file:true});
+  await c.groups.start(alice.address,value);await c.attachments.put(alice.address,value.seal.body.attachment.id,0,part.toString('base64url'));await c.groups.commit(alice.address,value.id);
+  c.addRoute('local-internet','wss://node.example/signal');const route=c.routes.get('local-internet');route.ready=true;
+  route.online.add(bob.address);route.online.add(charlie.address);const frames=[];c.send=(_route,frame)=>{frames.push(frame);return true;};
+  await c.flush();assert.deepEqual(frames.filter(f=>f.type==='courier_delivery').map(f=>f.to).sort(),[bob.address,charlie.address].sort());
+  const request=async actor=>({from:actor.address,to:c.address,request:await sign(actor,'attachment-request',{protocol:ATTACHMENT_PROTOCOL,from:actor.address,to:c.address,id:value.seal.body.attachment.id,index:0,requestId:randomBytes(16).toString('hex'),expiresAt:Date.now()+30000})});
+  for(const actor of [bob,charlie]){await c.sendFilePart(route,await request(actor));assert.equal(frames.at(-1).cipher,part.toString('base64url'));assert.equal(frames.at(-1).to,actor.address);}
+  const before=frames.length;await c.sendFilePart(route,await request(eve));assert.equal(frames.length,before);
+  await c.acceptReceipt({from:bob.address,id:value.id.replaceAll('-',''),receipt:await receipt(alice,bob,value)});assert.equal(c.attachments.stats().files,1);
+  await c.acceptReceipt({from:charlie.address,id:value.id.replaceAll('-',''),receipt:await receipt(alice,charlie,value)});assert.equal(c.attachments.stats().files,0);
 });
 
 test('expiry and abandoned partial uploads free data without waiting for inactive recipients or extending the author deadline',async()=>{
