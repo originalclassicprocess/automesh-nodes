@@ -1,3 +1,13 @@
+# 0.4.22 — Shared group delivery (2026-11-30)
+
+- Store a group ciphertext and attachment once for its author-signed audience.
+- Authenticate each recipient independently and delete data only after every
+  recipient confirms durable receipt, or at the original seven-day deadline.
+- Count one object and one file slot, charge the first custodian, and separate
+  authored objects from relays. Partial upload reservations expire after one
+  idle hour. Bounded no-payload receipts survive restart for up to seven days.
+- Guest group receipt access does not grant a node membership or private inbox
+  access. Freeze author audience, expiry and LAN scope against relay changes.
 # 0.4.21 — Signed file routes (2026-11-27)
 
 File envelopes can use a recipient's existing signed signaling route.

@@ -14,7 +14,7 @@ export function validateCourierJob(job, courier, now = Date.now()) {
   const b = job?.body;
   if (!b || b.protocol !== COURIER_PROTOCOL || b.courier !== courier || !isValidAccountId(b.from) || !isValidAccountId(b.to) ||
       b.from === b.to || (b.lanOnly !== undefined && typeof b.lanOnly !== 'boolean') || !courierId(b.id) || typeof b.packet !== 'string' || !/^[A-Za-z0-9_-]+$/.test(b.packet) ||
-      b.packet.length > COURIER_MAX_PACKET || !Number.isSafeInteger(b.expiresAt) || b.expiresAt <= now || b.expiresAt > now + COURIER_TTL ||
+      b.packet.length > COURIER_MAX_PACKET || !Number.isSafeInteger(b.expiresAt) || b.expiresAt <= now || b.expiresAt > now + COURIER_TTL + (b.shared ? 300000 : 0) ||
       typeof job.publicKey !== 'string' || !/^04[a-f0-9]{128}$/.test(job.publicKey) ||
       typeof job.signature !== 'string' || !/^[a-f0-9]{128}$/.test(job.signature)) throw new Error('invalid_courier_job');
   if (b.attachment !== undefined) validateAttachment(b.attachment);

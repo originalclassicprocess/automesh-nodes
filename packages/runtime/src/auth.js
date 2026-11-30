@@ -5,6 +5,7 @@ import { nodeProofBytes } from '../../protocol/src/protocol.js';
 import { DEVICE_PATHS } from '../../protocol/src/devices.js';
 import {COURIER_PREKEY_PATHS} from '../../protocol/src/courier-prekeys.js';
 import {RECIPIENT_INBOX_PATHS} from '../../protocol/src/recipient-inbox.js';
+import {GROUP_QUEUE_PATHS} from '../../protocol/src/group-queue.js';
 
 export class NodeAuth {
   constructor(nodeId, now = Date.now, extraPaths = []) { this.nodeId = nodeId; this.now = now; this.challenges = new Map(); this.extraPaths = extraPaths; }
@@ -14,7 +15,7 @@ export class NodeAuth {
     if (!value || !isValidAccountId(value.address) || value.method !== 'POST' ||
         !['/node/pair', '/node/join', '/mailbox/put', '/mailbox/list', '/mailbox/receipts', '/mailbox/ack', '/mailbox/grant', '/mailbox/revoke', '/mailbox/status',
           '/outbox/put', '/outbox/status', '/outbox/list', '/outbox/receipts', '/outbox/outcomes', '/outbox/cancel', '/outbox/route', '/outbox/file/start', '/outbox/file/part', '/outbox/file/cancel',
-          '/inbox/list', '/inbox/ack', '/inbox/file/parts', ...RECIPIENT_INBOX_PATHS, ...COURIER_PREKEY_PATHS, ...DEVICE_PATHS, ...this.extraPaths].includes(value.path) ||
+          '/inbox/list', '/inbox/ack', '/inbox/file/parts', ...GROUP_QUEUE_PATHS, ...RECIPIENT_INBOX_PATHS, ...COURIER_PREKEY_PATHS, ...DEVICE_PATHS, ...this.extraPaths].includes(value.path) ||
         typeof value.digest !== 'string' || !/^[a-f0-9]{64}$/.test(value.digest)) throw new Error('invalid_challenge');
     const challenge = randomBytes(32).toString('hex');
     this.challenges.set(challenge, { address: value.address, method: value.method, path: value.path, digest: value.digest, expiresAt: this.now() + 30_000 });

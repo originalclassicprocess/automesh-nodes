@@ -10,6 +10,8 @@ import { MAILBOX_PROTOCOL } from '../../protocol/src/protocol.js';
 import { writeAtomic } from './files.js';
 import { DiskMailbox } from './mailbox.js';
 import { DiskAttachments } from './attachments.js';
+import { DiskGroupQueue } from './group-queue.js';
+import { GROUP_QUEUE_PROTOCOL, groupQueueRecipients, groupQueueJob, groupFileReference, groupQueueOrder } from '../../protocol/src/group-queue.js';
 import { attachmentLimits, validAttachmentRequest } from '../../protocol/src/attachment-protocol.js';
 import { COURIER_PURPOSE, openSecret, sealSecret } from './secrets.js';
 import { COURIER_ROUTE_PROTOCOL, COURIER_ROUTE_TTL, MAX_DISCOVERED_ROUTES, validateCourierRoute } from '../../protocol/src/courier-route.js';
@@ -89,7 +91,17 @@ export class Courier {
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     this.box = await new DiskMailbox(join(this.directory, 'outbox'), { maxBytes: this.maxBytes, maxMessages: this.maxMessages, retainOutcomes: true }).initialize();
     this.attachments = await new DiskAttachments(join(this.directory, 'attachments'), this.maxBytes, this.fileOptions).initialize();
+    this.groups = await new DiskGroupQueue(join(this.directory,'group-outbox'), {address:this.address,attachments:this.attachments,
+      verify:verifyCourierSignature,authorize:this.authorize,legacy:this.box,maxMessages:this.maxMessages,maxBytes:this.maxBytes}).initialize();
+    for(const r of this.groups.records.values())if(r.status==='stored'&&r.seal.body.attachment&&!this.attachments.records.get(r.seal.body.attachment.id)?.complete)
+      throw Error('corrupt_group_queue');
     for (const [id, r] of this.attachments.records) {
+      if(r.job.groupObject) {
+        const record=this.groups.records.get(r.job.groupObject.replaceAll('-',''));
+        if(!record || !record.batch) {await this.attachments.remove(id);continue;}
+        if(JSON.stringify(r.job)!==JSON.stringify(groupFileReference(record.batch))) throw Error('corrupt_group_queue');
+        continue;
+      }
       validateCourierJob(r.job, this.address); await verifyCourierSignature(r.job, 'job', r.job.body.from);
       if (['acknowledged','canceled','expired'].includes(this.box.records.get(r.job.body.id.replaceAll('-', ''))?.status)) await this.attachments.remove(id);
     }
@@ -134,10 +146,10 @@ export class Courier {
     // Keep the high-water mark after expiry; never fall back to an older route.
     return route?.body.expiresAt > Date.now() ? route : null;
   }
-  syncDiscovered(records) {
+  syncDiscovered(records, extraJobs=[]) {
     const candidates = new Map();
-    for (const record of records) {
-      const job = this.decode(record), b = this.routeFor(job)?.body;
+    for (const job of [...records.map(record=>this.decode(record)),...extraJobs]) {
+      const b = this.routeFor(job)?.body;
       if (!b || b.nodeAddress === this.address ||
           [...this.routes.values()].some(r => !r.discovered && r.url === b.signalingUrl)) continue;
       const key = `discovered:${b.signalingUrl}`;
@@ -166,6 +178,14 @@ export class Courier {
     await this.verifyRoute(job);
     if (job.body.route) await this.rememberRoute(sender,job.body.route);
     const existing = this.box.records.get(job.body.id.replaceAll('-', ''));
+    if(this.groups.records.has(job.body.id.replaceAll('-',''))) throw Error('message_conflict');
+    if(!existing) {
+      const legacy=this.box.quota(sender),shared=this.groups.stats(sender);
+      if(this.box.stats().messages+this.groups.stats().reservedMessages>=this.maxMessages ||
+          this.box.records.size+this.groups.records.size>=2*this.maxMessages)throw Object.assign(new Error('mailbox_full'),{limit:'node_messages'});
+      if(legacy.profileMessages+shared.reservedMessages>=legacy.profileMessageLimit || legacy.profileMessageBytes+shared.messageBytes+Buffer.byteLength(JSON.stringify(job))>legacy.profileMessageByteLimit)
+        throw Object.assign(new Error('mailbox_full'),{limit:'profile_messages'});
+    }
     if (job.body.attachment && (!existing || existing.status === 'stored')) await this.attachments.commit(job);
     let result;
     try { result = await this.box.put(sender, { protocol: MAILBOX_PROTOCOL, id: job.body.id.replaceAll('-', ''), expiresAt: job.body.expiresAt,
@@ -253,6 +273,7 @@ export class Courier {
     });
   }
   async sweepQueue() {
+    await this.groups.sweep();
     await this.box.serialized(() => this.box.sweep());
     await this.attachments.sweep();
     for (const [id,r] of this.attachments.records) if (['acknowledged','canceled','expired'].includes(this.box.records.get(r.job.body.id.replaceAll('-',''))?.status)) await this.attachments.remove(id);
@@ -261,34 +282,42 @@ export class Courier {
     if (!this.active) return;
     await this.sweepQueue();
     const records = [...this.box.records.values()].filter(r => r.status === 'stored' && this.authorize(r.sender));
-    this.syncDiscovered(records);
+    const sharedJobs=[];
+    for(const record of [...this.groups.records.values()].sort((a,b)=>groupQueueOrder(a.seal).localeCompare(groupQueueOrder(b.seal))))if(record.status==='stored'&&this.authorize(record.owner))
+      for(const peer of groupQueueRecipients(record.seal))if(!record.receipts[peer])sharedJobs.push(groupQueueJob(record.batch,peer));
+    this.syncDiscovered(records,sharedJobs);
     if (!this.ready) return;
     const routes = [...['lan', 'local-internet', 'internet'].map(name => this.routes.get(name)),
       ...[...this.routes.values()].filter(r => r.discovered)].filter(route => route?.ready);
     const allows = (route, body) => (route.name === 'lan' || !body.lanOnly) &&
       (!route.discovered || this.routeFor({body})?.body.signalingUrl === route.url);
+    const deliveries=records.map(record=>({record,job:this.decode(record),stamp:record.id}));
+    for(const record of [...this.groups.records.values()].sort((a,b)=>groupQueueOrder(a.seal).localeCompare(groupQueueOrder(b.seal)))) if(record.status==='stored'&&this.authorize(record.owner))
+      for(const peer of groupQueueRecipients(record.seal)) if(!record.receipts[peer])
+        deliveries.push({record,job:groupQueueJob(record.batch,peer),stamp:record.id.replaceAll('-','')+':'+peer});
     for (const route of routes) {
-      const targets = new Set(records.map(record => this.decode(record).body).filter(body => allows(route,body)).map(body => body.to));
+      const targets = new Set(deliveries.map(({job})=>job.body).filter(body => allows(route,body)).map(body => body.to));
       for (const peer of route.watched) if (!targets.has(peer)) { this.send(route, { type: 'unwatch_peer', to: peer }); route.watched.delete(peer); route.online.delete(peer); }
       for (const peer of targets) if (!route.watched.has(peer) && route.watched.size < 256) { route.watched.add(peer); this.send(route, { type: 'watch_peer', to: peer }); }
     }
     let sent = 0;
-    for (const record of records) {
-      const job = this.decode(record);
+    for (const {record,job,stamp} of deliveries) {
       // Prefer LAN initially. A stale LAN presence must not starve Internet:
       // unacknowledged jobs may try the other route on the next flush.
       const route = routes.find(route => allows(route,job.body) && route.online.has(job.body.to) &&
-        Date.now() - (route.lastSent.get(record.id) ?? 0) >= 10000);
+        Date.now() - (route.lastSent.get(stamp) ?? 0) >= 10000);
       if (!route) continue;
       const hop = await this.sign('hop', { protocol: COURIER_PROTOCOL, courier: this.address, digest: digest(job.body.packet), id: job.body.id });
-      if (!this.active || !this.authorize(record.sender) || this.box.records.get(record.id)?.status !== 'stored') continue;
-      if (this.send(route, { type: 'courier_delivery', to: job.body.to, job, hop })) route.lastSent.set(record.id, Date.now());
+      if (!this.active || !this.authorize(record.sender ?? record.owner) || record.status !== 'stored') continue;
+      if (this.send(route, { type: 'courier_delivery', to: job.body.to, job, hop })) route.lastSent.set(stamp, Date.now());
       if (++sent >= 4) break; // bounded small batch, not one message per timer tick
     }
-    for (const route of this.routes.values()) for (const id of route.lastSent.keys()) if (!this.box.records.has(id) || this.box.records.get(id).status !== 'stored') route.lastSent.delete(id);
+    const pending=new Set(deliveries.map(d=>d.stamp));
+    for (const route of this.routes.values()) for (const id of route.lastSent.keys()) if(!pending.has(id)) route.lastSent.delete(id);
   }
   async acceptReceipt(msg) {
     if (!isValidAccountId(msg.from) || typeof msg.receipt !== 'string' || msg.receipt.length > 2048 || !/^[a-f0-9]{32}$/.test(msg.id)) return;
+    if(this.groups.records.has(msg.id)) {await this.groups.acknowledge(msg.from,msg.id,msg.receipt);await this.flush();return;}
     const record = this.box.records.get(msg.id); if (!record || record.status !== 'stored') return;
     const job = this.decode(record); const receipt = JSON.parse(msg.receipt); const b = receipt?.body;
     if (!b || b.protocol !== COURIER_PROTOCOL || b.from !== job.body.to || msg.from !== b.from || b.to !== job.body.from || b.id !== job.body.id ||
@@ -300,18 +329,22 @@ export class Courier {
   }
   // Recipient proof is checked by the HTTP boundary. Listing never consumes
   // a job; only the existing recipient-signed durable-save receipt can do so.
-  async inbox(address, body, scope, sender) {
+  async inbox(address, body, scope, sender, sharedOnly=false) {
     if (!body || (body.cursor !== undefined && (typeof body.cursor !== 'string' || (body.cursor !== '' && !/^[a-f0-9]{32}$/.test(body.cursor)))))
       throw new Error('invalid_courier_job');
     await this.box.sweep();
-    const records = [...this.box.records.values()].filter(r => r.status === 'stored' && this.authorize(r.sender)&&(!sender||r.sender===sender))
-      .filter(r => { const j = this.decode(r); return j.body.to === address && (scope === 'lan' || !j.body.lanOnly); });
-    records.sort((a, b) => a.id.localeCompare(b.id));
-    const after = body.cursor ? records.findIndex(r => r.id > body.cursor) : 0;
-    if (after < 0) return { protocol: 'automesh-inbox-v1', deliveries: [], cursor: '' };
+    const records = [...this.box.records.values()].filter(r => !sharedOnly && r.status === 'stored' && this.authorize(r.sender)&&(!sender||r.sender===sender))
+      .filter(r => { const j = this.decode(r); return j.body.to === address && (scope === 'lan' || !j.body.lanOnly); })
+      .map(record=>({...record,job:this.decode(record),order:'0:'+record.id}));
+    records.push(...this.groups.deliveries(address,scope,sender).map(({record,job})=>({id:record.id.replaceAll('-',''),job,order:groupQueueOrder(record.seal)})));
+    records.sort((a, b) => a.order<b.order?-1:a.order>b.order?1:0);
+    const previous=body.cursor&&this.groups.records.get(body.cursor);
+    const afterOrder=body.cursor?(previous?groupQueueOrder(previous.seal):sharedOnly?'':'0:'+body.cursor):'';
+    const after=records.findIndex(r=>r.order>afterOrder);
+    if(after<0)return {protocol:'automesh-inbox-v1',deliveries:[],cursor:''};
     const deliveries = []; let bytes = 0, cursor = '';
     for (let i = after; i < records.length; i++) {
-      const record = records[i], job = this.decode(record);
+      const record = records[i], job = record.job;
       const hop = await this.sign('hop', { protocol: COURIER_PROTOCOL, courier: this.address, digest: digest(job.body.packet), id: job.body.id });
       const delivery = { from: this.address, job, hop }, cost = Buffer.byteLength(JSON.stringify(delivery));
       if (deliveries.length && (deliveries.length >= 8 || bytes + cost > 384 * 1024)) { cursor = records[i - 1].id; break; }
@@ -323,6 +356,12 @@ export class Courier {
     const request = body?.request;
     if (!validAttachmentRequest(request) || request.body.from !== address || request.body.to !== this.address) throw new Error('invalid_courier_job');
     const b = request.body, r = this.attachments.records.get(b.id);
+    if(r?.job?.groupObject) {
+      this.groups.file(address,b.id,scope,sender);await verifyCourierSignature(request,'attachment-request',address);
+      const parts=[];for(let index=b.index;index<Math.min(b.index+4,r.job.body.attachment.chunks);index++)
+        parts.push({index,cipher:await this.attachments.get(b.id,index)});
+      return {id:b.id,parts};
+    }
     if (!r?.complete || !this.authorize(r.job.body.from) || r.job.body.to !== address ||sender&&r.job.body.from!==sender||
         (scope !== 'lan' && r.job.body.lanOnly) || this.box.records.get(r.job.body.id.replaceAll('-', ''))?.status !== 'stored')
       throw new Error('sender_not_allowed');
@@ -337,6 +376,11 @@ export class Courier {
   async acknowledgeInbox(address, body, sender) {
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9]{32}$/.test(body.id) ||
         typeof body.receipt !== 'string' || body.receipt.length > 2048) throw new Error('invalid_courier_receipt');
+    const shared=this.groups.records.get(body.id);
+    if(shared) {
+      if(sender&&shared.owner!==sender)throw Error('group_queue_denied');
+      return this.groups.acknowledge(address,body.id,body.receipt);
+    }
     const record = this.box.records.get(body.id);
     if (!record||sender&&record.sender!==sender) throw new Error('invalid_courier_receipt');
     if (record.status === 'acknowledged') {
@@ -348,6 +392,13 @@ export class Courier {
   async sendFilePart(route, msg) {
     if (!validAttachmentRequest(msg.request) || msg.to !== this.address || msg.request.body.from !== msg.from || msg.request.body.to !== this.address) return;
     const b = msg.request.body, r = this.attachments.records.get(b.id);
+    if(r?.job?.groupObject) {
+      let shared;try{shared=this.groups.file(msg.from,b.id,route.name==='lan'?'lan':'internet');}catch{return;}
+      if(route.discovered&&this.routeFor(groupQueueJob(shared.batch,msg.from))?.body.signalingUrl!==route.url)return;
+      await verifyCourierSignature(msg.request,'attachment-request',msg.from);
+      const cipher=await this.attachments.get(b.id,b.index);
+      this.send(route,{type:'courier_file_chunk',to:msg.from,id:b.id,index:b.index,requestId:b.requestId,cipher});return;
+    }
     if (!r?.complete || !this.authorize(r.job.body.from) || r.job.body.to !== msg.from || (route.name !== 'lan' && r.job.body.lanOnly) ||
         (route.discovered && this.routeFor(r.job)?.body.signalingUrl !== route.url) ||
         this.box.records.get(r.job.body.id.replaceAll('-', ''))?.status !== 'stored') return;
@@ -356,6 +407,7 @@ export class Courier {
     this.send(route, { type: 'courier_file_chunk', to: msg.from, id: b.id, index: b.index, requestId: b.requestId, cipher });
   }
   async removeMember(address) {
+    await this.groups.removeMember(address);
     await this.box.removeWhere(record => record.sender === address);
     for (const [id, record] of this.attachments.records) if (record.job.body.from === address) await this.attachments.remove(id);
     if ([...this.learnedRoutes.values()].some(r => r.body.to === address)) {
@@ -372,7 +424,7 @@ export class Courier {
     await this.attachments.sweep();
     const jobs=new Map();
     for(const r of this.box.records.values())if(r.sender===sender&&r.status==='stored')jobs.set(r.id,this.decode(r));
-    for(const r of this.attachments.records.values())if(r.job.body.from===sender&&!this.box.records.has(r.job.body.id.replaceAll('-','')))
+    for(const r of this.attachments.records.values())if(!r.job.groupObject&&r.job.body.from===sender&&!this.box.records.has(r.job.body.id.replaceAll('-','')))
       jobs.set(r.job.body.id.replaceAll('-',''),r.job);
     const entries=[...jobs].sort(([a],[b])=>a.localeCompare(b)).filter(([id])=>id>cursor);
     const page=[];let bytes=0;
@@ -382,8 +434,10 @@ export class Courier {
   stats(address) {
     const records = [...this.box.records.values()].filter(record => !address || record.sender === address);
     const files = [...this.attachments.records.values()].filter(record => !address || record.job.body.from === address);
-    return { ...this.box.stats(), messages: records.filter(record => record.status === 'stored').length,
-    bytes: records.reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record)), 0), address: this.address, relay: this.relay, status: this.status, enabled: this.enabled,
+    const shared=this.groups.stats(address);
+    return { ...this.box.stats(), messages: records.filter(record => record.status === 'stored').length+shared.messages,
+    bytes: records.reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record)), 0)+shared.bytes, address: this.address, relay: this.relay, status: this.status, enabled: this.enabled,
+    groupQueueProtocol:GROUP_QUEUE_PROTOCOL,groupQueue:{...shared,ttlMs:7*86400000,receiptRetentionMs:7*86400000,deleteAfter:'all-received'},
     attachments: { files: files.length, bytes: files.reduce((sum, record) => sum + this.attachments.cost(record.job.body.attachment), 0),
       uploading: files.filter(r => !r.complete).length, maxFiles: address ? this.attachments.maxFilesPerProfile : this.attachments.maxFiles,
       maxFilesPerProfile: this.attachments.maxFilesPerProfile, uploadIdleMs: this.attachments.stats().uploadIdleMs }, fileQueue: attachmentLimits(),
@@ -397,5 +451,5 @@ export class Courier {
       localInternet: this.routes.get('local-internet')?.status ?? 'disabled' } }; }
   async close() { this.active = false; clearInterval(this.timer);
     for (const route of this.routes.values()) { route.ready = false; clearTimeout(route.reconnect); route.ws?.terminate(); }
-    await this.chain; await this.box.chain; await this.attachments.chain; this.privateKey = null; }
+    await this.chain; await this.box.chain; await this.groups.chain; await this.attachments.chain; this.privateKey = null; }
 }
