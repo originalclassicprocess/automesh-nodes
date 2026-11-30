@@ -7,3 +7,4 @@ export * from './account-id.js';
 export * from './bech32m.js';
 export * from './registration-proof.js';
 export * from './recipient-inbox.js';
+export * from './group-queue.js';
