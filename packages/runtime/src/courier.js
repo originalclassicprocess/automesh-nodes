@@ -1,3 +1,4 @@
+import {groupHasReceipt} from './group-direct-receipts.js';
 import { webcrypto, createHash } from 'node:crypto';
 import { readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -284,7 +285,7 @@ export class Courier {
     const records = [...this.box.records.values()].filter(r => r.status === 'stored' && this.authorize(r.sender));
     const sharedJobs=[];
     for(const record of [...this.groups.records.values()].sort((a,b)=>groupQueueOrder(a.seal).localeCompare(groupQueueOrder(b.seal))))if(record.status==='stored'&&this.authorize(record.owner))
-      for(const peer of groupQueueRecipients(record.seal))if(!record.receipts[peer])sharedJobs.push(groupQueueJob(record.batch,peer));
+      for(const peer of groupQueueRecipients(record.seal))if(!groupHasReceipt(record,peer))sharedJobs.push(groupQueueJob(record.batch,peer));
     this.syncDiscovered(records,sharedJobs);
     if (!this.ready) return;
     const routes = [...['lan', 'local-internet', 'internet'].map(name => this.routes.get(name)),
@@ -293,7 +294,7 @@ export class Courier {
       (!route.discovered || this.routeFor({body})?.body.signalingUrl === route.url);
     const deliveries=records.map(record=>({record,job:this.decode(record),stamp:record.id}));
     for(const record of [...this.groups.records.values()].sort((a,b)=>groupQueueOrder(a.seal).localeCompare(groupQueueOrder(b.seal)))) if(record.status==='stored'&&this.authorize(record.owner))
-      for(const peer of groupQueueRecipients(record.seal)) if(!record.receipts[peer])
+      for(const peer of groupQueueRecipients(record.seal)) if(!groupHasReceipt(record,peer))
         deliveries.push({record,job:groupQueueJob(record.batch,peer),stamp:record.id.replaceAll('-','')+':'+peer});
     for (const route of routes) {
       const targets = new Set(deliveries.map(({job})=>job.body).filter(body => allows(route,body)).map(body => body.to));

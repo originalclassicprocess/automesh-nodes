@@ -5,7 +5,7 @@ import { validateAttachment } from './attachment-protocol.js';
 export const GROUP_QUEUE_PROTOCOL = 'automesh-group-queue-v1';
 export const GROUP_QUEUE_MAX_PACKET = 12 * 1024;
 export const GROUP_QUEUE_MAX_MEMBERS = 10;
-export const GROUP_QUEUE_PATHS = ['/outbox/group/start','/outbox/group/put','/outbox/group/status','/outbox/group/cancel',
+export const GROUP_QUEUE_PATHS = ['/outbox/group/start','/outbox/group/put','/outbox/group/status','/outbox/group/cancel','/outbox/group/receipts',
   '/group-inbox/list','/group-inbox/parts','/group-inbox/ack'];
 /** @param {unknown} value @param {number} size */
 const hex = (value, size) => typeof value === 'string' && new RegExp(`^[a-f0-9]{${size}}$`).test(value);
