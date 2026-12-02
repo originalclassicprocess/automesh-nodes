@@ -22,7 +22,8 @@ import { DEVICE_DIRECTORY, DEVICE_PATHS } from '../../protocol/src/devices.js';
 import { QUEUE_LIMIT_REASONS, textReserve } from './queue-quota.js';
 import {CourierPrekeys} from './prekeys.js';
 import {COURIER_PREKEY_PROTOCOL,COURIER_PREKEY_PATHS} from '../../protocol/src/courier-prekeys.js';
-import {NotificationWakes,NOTIFICATION_WAKE_PROTOCOL} from './notification-wakes.js';
+import {NotificationWakes,NOTIFICATION_WAKE_PROTOCOL,GROUP_NOTIFICATION_WAKE,groupWakeEvent} from './notification-wakes.js';
+import {GROUP_DIRECT_RECEIPTS,groupHasReceipt} from './group-direct-receipts.js';
 import { GROUP_QUEUE_PROTOCOL } from '../../protocol/src/group-queue.js';
 
 const BODY_LIMIT = 192 * 1024;
@@ -62,7 +63,12 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
   const courier = await new Courier(directory, { maxBytes, maxMessages, maxFiles, maxFilesPerProfile, relay: courierRelay, testRelay, secretProtector, lanEnabled: signalingEnabled && localRouteScope === 'lan', localInternetEnabled: signalingEnabled && localRouteScope === 'internet',
     serialize, authorize: address => !state.failed && state.value.members.some(member => member.address === address) }).initialize();
   let notificationWakes=null;
-  try{notificationWakes=await new NotificationWakes(directory,{origins,now,permitted:address=>!state.failed&&state.value.members.some(member=>member.address===address)}).initialize();}catch{/* Optional notifications never prevent message delivery/startup. */}
+  try{notificationWakes=await new NotificationWakes(directory,{origins,now,permitted:(address,to,input)=>{
+    if(state.failed||!state.value.members.some(member=>member.address===address))return false;
+    if(!input.body.group)return true;
+    return [...courier.groups.records.values()].some(r=>r.status==='stored'&&r.owner===address&&!r.batch.lanOnly&&r.expiresAt>now()&&
+      r.seal.body.group===input.body.group&&r.seal.body.members.includes(to)&&to!==r.seal.body.author&&!groupHasReceipt(r,to)&&groupWakeEvent(r.seal,to)===input.body.event);
+  }}).initialize();}catch{/* Optional notifications never prevent message delivery/startup. */}
   const prekeys=await new CourierPrekeys(join(directory,'courier-prekeys'),{nodeId:state.value.nodeId,now,
     maxBytes:Math.min(8*1024*1024,Math.floor(maxBytes/8)),isMember:address=>!state.failed&&state.value.members.some(m=>m.address===address)}).initialize();
   const devices = await new DeviceDirectory(directory, { maxBytes, maxMessages, now, nodeId: state.value.nodeId, publicKey: courier.publicKey,
@@ -161,7 +167,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
       }
       if (request.method !== 'POST' || !['/node/challenge', '/node/pair', '/node/join', '/mailbox/put', '/mailbox/list', '/mailbox/receipts',
         '/mailbox/ack', '/mailbox/grant', '/mailbox/revoke', '/mailbox/status', '/outbox/put', '/outbox/status', '/outbox/list', '/outbox/receipts', '/outbox/outcomes', '/outbox/cancel', '/outbox/route', '/outbox/file/start', '/outbox/file/part', '/outbox/file/cancel',
-          '/inbox/list', '/inbox/ack', '/inbox/file/parts', '/group-inbox/list', '/group-inbox/parts', '/group-inbox/ack', '/outbox/group/start', '/outbox/group/put', '/outbox/group/status', '/outbox/group/cancel', ...RECIPIENT_INBOX_PATHS, ...COURIER_PREKEY_PATHS, ...DEVICE_PATHS, ...(panel ? ['/admin/connect/approve'] : [])].includes(request.url)) {
+          '/inbox/list', '/inbox/ack', '/inbox/file/parts', '/group-inbox/list', '/group-inbox/parts', '/group-inbox/ack', '/outbox/group/start', '/outbox/group/put', '/outbox/group/receipts', '/outbox/group/status', '/outbox/group/cancel', ...RECIPIENT_INBOX_PATHS, ...COURIER_PREKEY_PATHS, ...DEVICE_PATHS, ...(panel ? ['/admin/connect/approve'] : [])].includes(request.url)) {
         json(response, 404, { error: 'not_found' }); return;
       }
       if (request.headers['content-type'] !== 'application/json') { json(response, 415, { error: 'json_required' }); return; }
@@ -223,11 +229,23 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
             courier.groups.maxMessages=Math.max(0,maxMessages-mailboxes.stats().messages-devices.stats().messages);
             courier.attachments.maxBytes=Math.max(0,maxBytes-totalStats().bytes+courier.attachments.stats().bytes-textReserve(maxBytes));
             try {
-              let result=request.url==='/outbox/group/start' ? await courier.groups.start(identity.address,body.batch)
-                : await courier.groups.commit(identity.address,body.id??body.batch);
+              let result=request.url==='/outbox/group/receipts'?await courier.groups.recordDirect(identity.address,body.id,body.directReceipts):
+                request.url==='/outbox/group/start' ? await courier.groups.start(identity.address,body.batch):await courier.groups.commit(identity.address,body.id??body.batch);
+              if(body.directReceipts&&request.url!=='/outbox/group/receipts')result=await courier.groups.recordDirect(identity.address,result.id,body.directReceipts);
               if(result.status==='stored'&&result.custodian===identity.address&&body.selfReceipt){
                 await courier.groups.acknowledge(identity.address,result.id,body.selfReceipt);
                 result=courier.groups.result(courier.groups.records.get(result.id.replaceAll('-','')));
+              }
+              if(notificationWakes&&result.status==='stored'){
+                const r=courier.groups.records.get(result.id.replaceAll('-',''));
+                if(r?.owner===identity.address&&!r.batch.lanOnly&&Array.isArray(body.notifications)&&body.notifications.length<=9){
+                  for(const value of body.notifications){
+                    if(!value||!r.seal.body.members.includes(value.to)||value.to===r.seal.body.author||groupHasReceipt(r,value.to))continue;
+                    const envelope=value.notification;
+                    if(!Array.isArray(envelope?.requests)||envelope.requests.some(v=>v.input?.body?.group!==r.seal.body.group||v.input?.body?.event!==groupWakeEvent(r.seal,value.to)))continue;
+                    try{await notificationWakes.add(identity.address,value.to,envelope);}catch{/* Stored delivery is independent of notification availability. */}
+                  }
+                }
               }
               courier.enqueue(()=>courier.flush());return result;
             } finally {courier.groups.maxBytes=groupBudget;courier.groups.maxMessages=maxMessages;courier.attachments.maxBytes=fileBudget;}
@@ -240,7 +258,8 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
             storedIds.push(...[...courier.groups.records.values()].filter(r=>r.owner===identity.address&&r.status==='stored').map(r=>r.id.replaceAll('-','')));
             const shared=courier.groups.stats(identity.address), allShared=courier.groups.stats(), legacy=courier.box.quota(identity.address);
             return {...profile,storedIds,prekeyProtocol:COURIER_PREKEY_PROTOCOL,prekeyPeers:prekeys.summary(identity.address),
-              ...(notificationWakes?{notificationProtocol:NOTIFICATION_WAKE_PROTOCOL,notificationProviders:notificationWakes.providers}:{}),
+              groupDirectReceipts:GROUP_DIRECT_RECEIPTS,
+              ...(notificationWakes?{notificationProtocol:NOTIFICATION_WAKE_PROTOCOL,groupNotificationProtocol:GROUP_NOTIFICATION_WAKE,notificationProviders:notificationWakes.providers}:{}),
               quota:{protocol:'automesh-queue-quota-v1',profileFiles:profile.attachments.files,profileFileBytes:profile.attachments.bytes,
                 profileFileLimit:courier.attachments.maxFilesPerProfile,...legacy,
                 profileMessages:legacy.profileMessages+shared.reservedMessages,profileMessageBytes:legacy.profileMessageBytes+shared.messageBytes,
@@ -404,7 +423,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
   control.maxConnections = 8; control.headersTimeout = 5000; control.requestTimeout = 5000;
   const sweep = setInterval(() => { for (const box of mailboxes.all()) void box.serialized(() => box.sweep()).catch(() => {});
     if(!closing)void serialize(()=>prekeys.sweep()).catch(()=>{}); }, 60_000); sweep.unref();
-  return { createPublicServer, control, state, mailbox, mailboxes, courier, devices, prekeys,
+  return { createPublicServer, control, state, mailbox, mailboxes, courier, devices, prekeys, notificationWakes,
     async close() {
       if (closing) return;
       closing = true; clearInterval(sweep); panel?.close();

@@ -10,6 +10,7 @@ import { createNodeService } from '../packages/runtime/src/index.js';
 import { GROUP_QUEUE_PROTOCOL, groupQueueId, groupQueueBody } from '../packages/protocol/src/group-queue.js';
 import { courierBytes, nodeProofBytes, ATTACHMENT_PROTOCOL, ATTACHMENT_CHUNK_BYTES, COURIER_PROTOCOL } from '../packages/protocol/src/index.js';
 import { identity, protector, job } from './fixtures.mjs';
+import {groupWakeEvent} from '../packages/runtime/src/notification-wakes.js';
 const roots=[], services=[];
 afterEach(async()=>{for(const c of services.splice(0))await c.close();for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -25,6 +26,11 @@ async function batch(node,accounts,{file=false,owner=accounts[0],expiresAt=Date.
   return {value,part,owner};
 }
 async function receipt(owner,peer,b){return JSON.stringify(await sign(peer,'receipt',{protocol:COURIER_PROTOCOL,from:peer.address,to:owner.address,id:b.id,digest:hash(b.packet)}));}
+async function directReceipt(peer,seal,state=seal.body.attachment?'saved':'received'){
+  const body={hash:seal.body.hash,by:peer.address,state};
+  const data=Buffer.from(JSON.stringify(['Automesh group receipt v1',seal.body.group,body.hash,body.by,body.state]));
+  return {...body,publicKey:Buffer.from(peer.publicKey,'hex').toString('base64'),signature:Buffer.from(await webcrypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},peer.keys.privateKey,data)).toString('base64')};
+}
 async function courier(options={}){const c=await new Courier(await directory(),{maxBytes:64*1024*1024,secretProtector:protector(),localInternetEnabled:true,...options}).initialize();services.push(c);return c;}
 
 test('one disk copy and one quota slot serve nine independently authenticated recipients, survive restart and delete on the last ACK',async()=>{
@@ -168,4 +174,53 @@ test('real signed HTTP permits only snapshot recipients to list/chunk/ACK, keeps
   await api(charlie,'/group-inbox/ack',{id:value.id,receipt:await receipt(alice,charlie,value)});
   const after=(await api(alice,'/outbox/status',{})).value.quota;
   assert.equal(after.profileMessages,0);assert.equal(after.profileFiles,0);
+});
+
+test('signed P2P file receipts survive restart, reject card acknowledgements and release one shared copy on the final node ACK',async()=>{
+  const protect=protector(),c=await courier({secretProtector:protect}),users=await Promise.all([identity(),identity(),identity()]);
+  const {value,part}=await batch(c,users,{file:true});await c.groups.start(users[0].address,value);
+  await assert.rejects(c.groups.recordDirect(users[0].address,value.id,[await directReceipt(users[1],value.seal,'received')]));
+  const saved=await directReceipt(users[1],value.seal);
+  await assert.rejects(c.groups.recordDirect(users[0].address,value.id,[{...saved,by:users[2].address}]));
+  await assert.rejects(c.groups.recordDirect(users[0].address,value.id,[{...saved,hash:'0'.repeat(64)}]));
+  assert.equal((await c.groups.recordDirect(users[0].address,value.id,[saved])).status,'uploading');
+  await c.attachments.put(users[0].address,value.seal.body.attachment.id,0,part.toString('base64url'));await c.groups.commit(users[0].address,value.id);
+  const root=c.directory;await c.close();services.splice(services.indexOf(c),1);
+  const restarted=await new Courier(root,{maxBytes:64*1024*1024,secretProtector:protect,localInternetEnabled:true}).initialize();services.push(restarted);
+  assert.equal((await restarted.inbox(users[1].address,{},'internet')).deliveries.length,0);
+  assert.equal((await restarted.inbox(users[2].address,{},'internet')).deliveries.length,1);
+  await restarted.groups.acknowledge(users[2].address,value.id,await receipt(users[0],users[2],value));
+  assert.equal(restarted.groups.stats().messages,0);assert.equal(restarted.attachments.stats().files,0);
+});
+
+test('HTTP group wakes start only after full file commit and exclude verified P2P recipients',async()=>{
+  const root=await directory(),hosts=['127.0.0.1:0'];
+  const service=await createNodeService({directory:root,hosts,origins:['https://automesh.online'],adminToken:'a'.repeat(64),secretProtector:protector(),testHttp:true,localRouteScope:'internet'});services.push(service);
+  const sent=[];service.notificationWakes.send=async(provider,input)=>sent.push(input);
+  const server=service.createPublicServer();server.listen(0,'127.0.0.1');await once(server,'listening');hosts.push('127.0.0.1:'+server.address().port);const url='http://'+hosts[1];
+  const users=await Promise.all([identity(),identity(),identity()]),[alice,bob,charlie]=users;
+  await service.state.change(s=>{s.owner={address:alice.address,publicKey:alice.publicKey};s.members=[{...s.owner,senders:[]}];});
+  const api=async(who,path,body)=>{
+    const raw=JSON.stringify(body),d=hash(raw),c=await(await fetch(url+'/node/challenge',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:who.address,method:'POST',path,digest:d})})).json();
+    const proof={address:who.address,publicKey:who.publicKey,challenge:c.challenge,signature:Buffer.from(await webcrypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},who.keys.privateKey,nodeProofBytes(c.nodeId,who.address,c.challenge,'POST',path,d))).toString('hex')};
+    const response=await fetch(url+path,{method:'POST',headers:{'Content-Type':'application/json','X-Automesh-Proof':Buffer.from(JSON.stringify(proof)).toString('base64url')},body:raw});return {status:response.status,value:await response.json()};
+  };
+  const {value,part}=await batch(service.courier,users,{file:true}),directReceipts=[await directReceipt(bob,value.seal)];
+  const notifications=[];
+  for(const to of [bob,charlie]){
+    const provider='https://automesh.online/api/notifications',input={account:alice.address,device:randomBytes(32).toString('base64url'),at:Date.now(),nonce:randomBytes(32).toString('base64url'),
+      body:{to:to.address,group:value.seal.body.group,event:groupWakeEvent(value.seal,to.address),mention:false,kind:'message'},publicKey:Buffer.from(alice.publicKey,'hex').toString('base64url'),signature:''};
+    input.signature=Buffer.from(await webcrypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},alice.keys.privateKey,Buffer.from(JSON.stringify(['automesh-notifications-v1',provider,'group-notify',input.account,input.device,input.at,input.nonce,input.body])))).toString('base64url');
+    notifications.push({to:to.address,notification:{protocol:'automesh-notification-wake-v1',requests:[{provider,input}]}});
+  }
+  assert.equal((await api(alice,'/outbox/group/start',{batch:value,directReceipts,notifications})).status,200);await service.notificationWakes.flush();assert.equal(sent.length,0);
+  assert.equal((await api(alice,'/outbox/group/put',{id:value.id,notifications})).status,400);assert.equal(sent.length,0);
+  assert.equal((await api(alice,'/outbox/file/part',{id:value.seal.body.attachment.id,index:0,cipher:part.toString('base64url')})).status,200);assert.equal(sent.length,0);
+  const committed=await api(alice,'/outbox/group/put',{id:value.id,directReceipts,notifications});assert.equal(committed.status,200);await service.notificationWakes.flush();
+  assert.deepEqual(sent.map(input=>input.body.to),[charlie.address]);
+  assert.equal((await api(bob,'/group-inbox/list',{})).value.deliveries.length,0);
+  assert.equal((await api(charlie,'/group-inbox/list',{})).value.deliveries.length,1);
+  assert.equal((await api(alice,'/outbox/status',{})).value.quota.profileMessages,1);
+  await api(charlie,'/group-inbox/ack',{id:value.id,receipt:await receipt(alice,charlie,value)});
+  assert.equal(service.courier.attachments.stats().files,0);
 });

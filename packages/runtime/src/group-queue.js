@@ -5,6 +5,7 @@ import { GROUP_QUEUE_PROTOCOL, validateGroupSeal, validateGroupBatch, groupQueue
 import { COURIER_PROTOCOL } from '../../protocol/src/courier-protocol.js';
 import { privateDirectory, writeAtomic, removeAtomic } from './files.js';
 import { queueLimit, UPLOAD_IDLE_MS } from './queue-quota.js';
+import {verifyDirectReceipt,groupHasReceipt} from './group-direct-receipts.js';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const bytes = value => Buffer.byteLength(JSON.stringify(value));
 const active = r => r.status === 'stored' || r.status === 'uploading';
@@ -41,6 +42,8 @@ export class DiskGroupQueue {
             JSON.stringify(r.batch.seal) !== JSON.stringify(r.seal) || digest(r.batch.packet) !== r.digest) throw Error('corrupt_group_queue');
       } else if (r.batch !== undefined || !Number.isSafeInteger(r.finishedAt)) throw Error('corrupt_group_queue');
       for (const [peer,receipt] of Object.entries(r.receipts)) await this.verifyReceipt(r,peer,receipt);
+      if(r.directReceipts!==undefined&&(!r.directReceipts||typeof r.directReceipts!=='object'||Array.isArray(r.directReceipts)||Object.keys(r.directReceipts).length>9))throw Error('corrupt_group_queue');
+      for(const [peer,receipt] of Object.entries(r.directReceipts??{}))if(peer!==(await verifyDirectReceipt(r,receipt)).by)throw Error('corrupt_group_queue');
       this.records.set(key(r.id),r);
     }
     await this.sweep();
@@ -128,7 +131,7 @@ export class DiskGroupQueue {
   result(r) {
     const file=r.seal.body.attachment && this.attachments.records.get(r.seal.body.attachment.id);
     return {protocol:GROUP_QUEUE_PROTOCOL,id:r.id,status:r.status,custodian:r.owner,expiresAt:r.expiresAt,
-      receivedBy:Object.keys(r.receipts),receipts:r.receipts,received:file?[...file.parts]:[]};
+      receivedBy:[...new Set([...Object.keys(r.receipts),...Object.keys(r.directReceipts??{})])],receipts:r.receipts,directReceipts:r.directReceipts??{},received:file?[...file.parts]:[]};
   }
   commit(owner,batch) { return this.serialized(async()=>{
     if(typeof batch==='string') {
@@ -152,20 +155,31 @@ export class DiskGroupQueue {
     if(b?.protocol!==COURIER_PROTOCOL || b.from!==peer || b.to!==r.owner || b.id!==r.id || b.digest!==r.digest) throw Error('invalid_courier_receipt');
     await this.verify(receipt,'receipt',peer);return receipt;
   }
+  recordDirect(owner,id,receipts){return this.serialized(async()=>{
+    this.assertReady();const r=this.records.get(key(id));
+    if(!r||!r.seal.body.members.includes(owner)||!this.authorize(owner)||!Array.isArray(receipts)||receipts.length>9)throw Error('group_queue_denied');
+    const directReceipts={...r.directReceipts};
+    for(const receipt of receipts){await verifyDirectReceipt(r,receipt);directReceipts[receipt.by]=receipt;}
+    if(!active(r))return this.result(r);
+    const next={...r,directReceipts};
+    if(groupQueueRecipients(r.seal).every(peer=>groupHasReceipt(next,peer)))await this.terminal(next,'acknowledged');
+    else await this.write(next);
+    return this.result(this.records.get(key(id)));
+  });}
   acknowledge(peer,id,text) { return this.serialized(async()=>{
     this.assertReady();const r=this.records.get(key(id));
     if(!r || !this.authorize(r.owner)) throw Error('group_queue_denied');
     await this.verifyReceipt(r,peer,text);
-    if(r.receipts[peer]) return {acknowledged:true};
+    if(groupHasReceipt(r,peer)) return {acknowledged:true};
     if(r.status!=='stored' || r.expiresAt<=this.now()) throw Error('group_queue_denied');
     const next={...r,receipts:{...r.receipts,[peer]:text}};
-    if(groupQueueRecipients(r.seal).every(p=>next.receipts[p])) await this.terminal(next,'acknowledged');
+    if(groupQueueRecipients(r.seal).every(p=>groupHasReceipt(next,p))) await this.terminal(next,'acknowledged');
     else await this.write(next);
     return {acknowledged:true};
   }); }
   deliveries(peer,scope,owner) {
     return [...this.records.values()].filter(r=>r.status==='stored' && r.expiresAt>this.now() && this.authorize(r.owner) &&
-      (!owner || r.owner===owner) && (scope==='lan' || !r.batch.lanOnly) && !r.receipts[peer] && groupQueueRecipients(r.seal).includes(peer))
+      (!owner || r.owner===owner) && (scope==='lan' || !r.batch.lanOnly) && !groupHasReceipt(r,peer) && groupQueueRecipients(r.seal).includes(peer))
       .map(r=>({record:r,job:groupQueueJob(r.batch,peer)}));
   }
   file(peer,id,scope,owner) {

@@ -1,3 +1,14 @@
+# 0.4.24 — Group upload-ready notifications (unreleased)
+
+- Queue client-signed group notifications only after the complete message/file is
+  stored, for original recipients still waiting for a full copy.
+- Verify and persist independent identity-signed P2P receipts. Card ACKs cannot
+  stand in for file receipt. Skip confirmed recipients in node delivery and
+  release the single shared object after all receipts, regardless of route.
+- Keep permission checks, approved provider origins, bounded wake retries and
+  LAN privacy. Recheck receipt state before retrying a queued notification.
+- Installed home nodes need an explicit package update for autonomous group wakes.
+
 # 0.4.22 — Shared group delivery (2026-11-30)
 
 - Store a group ciphertext and attachment once for its author-signed audience.

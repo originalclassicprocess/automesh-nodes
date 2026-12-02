@@ -6,6 +6,8 @@ import {privateDirectory,writeAtomic} from './files.js';
 import {accountIdFromPublicKey} from '../../protocol/src/account-id.js';
 
 export const NOTIFICATION_WAKE_PROTOCOL='automesh-notification-wake-v1';
+export const GROUP_NOTIFICATION_WAKE='automesh-group-node-ready-v1';
+export const groupWakeEvent=(seal,to)=>createHash('sha256').update(`automesh-notifications-v1:group:${seal.body.author}:${seal.body.group}:${to}:${seal.body.message}`).digest('base64url');
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join()===keys.sort().join();
 const token=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{22,86}$/.test(value);
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -15,7 +17,7 @@ const endpoint=origin=>{try{const u=new URL(origin);return u.protocol==='https:'
 export function forwardNotification(provider,input){
   const bytes=Buffer.from(JSON.stringify(input));
   return new Promise((resolve,reject)=>{
-    const req=httpsRequest(provider+'/notify',{method:'POST',headers:{'Content-Type':'application/json','Content-Length':bytes.length},signal:AbortSignal.timeout(8000)},res=>{
+    const req=httpsRequest(provider+(input.body.group?'/group-notify':'/notify'),{method:'POST',headers:{'Content-Type':'application/json','Content-Length':bytes.length},signal:AbortSignal.timeout(8000)},res=>{
       res.resume();res.on('error',reject);res.on('end',()=>res.statusCode>=200&&res.statusCode<300?resolve():reject(Object.assign(Error('notification_rejected'),{statusCode:res.statusCode})));
     });req.on('error',reject);req.end(bytes);
   });
@@ -34,13 +36,16 @@ export class NotificationWakes{
     this.timer=setInterval(()=>{void this.flush().catch(()=>{});},15000);this.timer.unref?.();void this.flush().catch(()=>{});return this;
   }
   async valid(sender,to,provider,input){
+    const group=input?.body?.group;
+    const validBody=group===undefined?exact(input?.body,['to','kind','event','returnRoute'])&&input.body.returnRoute===null:
+      exact(input?.body,['to','group','event','mention','kind'])&&typeof group==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(group)&&typeof input.body.mention==='boolean';
     if(!this.providers.includes(provider)||!exact(input,['account','device','at','nonce','body','publicKey','signature'])||input.account!==sender||
       !token(input.device)||!token(input.nonce)||!Number.isSafeInteger(input.at)||Math.abs(input.at-this.now())>120000||
-      !exact(input.body,['to','kind','event','returnRoute'])||input.body.to!==to||input.body.kind!=='message'||input.body.returnRoute!==null||!token(input.body.event)||
+      !validBody||input.body.to!==to||input.body.kind!=='message'||!token(input.body.event)||
       typeof input.publicKey!=='string'||input.publicKey.length!==87||typeof input.signature!=='string'||input.signature.length!==86)return false;
     try{const pub=Buffer.from(input.publicKey,'base64url');if(await accountIdFromPublicKey(pub,webcrypto.subtle)!==sender)return false;
       const key=await webcrypto.subtle.importKey('raw',pub,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
-      const data=new TextEncoder().encode(JSON.stringify(['automesh-notifications-v1',provider,'notify',input.account,input.device,input.at,input.nonce,input.body]));
+      const data=new TextEncoder().encode(JSON.stringify(['automesh-notifications-v1',provider,group?'group-notify':'notify',input.account,input.device,input.at,input.nonce,input.body]));
       return await webcrypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,Buffer.from(input.signature,'base64url'),data);
     }catch{return false;}
   }
@@ -67,7 +72,7 @@ export class NotificationWakes{
     this.running=(async()=>{
       for(let n=0;n<8&&!this.stopped;n++){
         const job=await this.serial(async()=>this.jobs.find(j=>j.due<=this.now()&&j.expires>this.now()&&j.attempts<4));if(!job)break;
-        let done=!this.permitted(job.sender)||!this.jobs.some(j=>j.id===job.id);
+        let done=!this.permitted(job.sender,job.to,job.input)||!this.jobs.some(j=>j.id===job.id);
         if(!done)try{await this.send(job.provider,job.input);done=true;}catch(e){done=[400,401,403,404,410].includes(e.statusCode);}
         await this.serial(async()=>{const prior=this.jobs;if(done)this.jobs=this.jobs.filter(j=>j.id!==job.id&&j.expires>this.now());else this.jobs=this.jobs.map(j=>j.id===job.id?{...j,attempts:j.attempts+1,due:this.now()+15000*2**j.attempts}:j).filter(j=>j.expires>this.now());try{await this.save();}catch(e){this.jobs=prior;throw e;}});
       }
