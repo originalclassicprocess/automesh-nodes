@@ -26,9 +26,11 @@ import {NotificationWakes,NOTIFICATION_WAKE_PROTOCOL,GROUP_NOTIFICATION_WAKE,gro
 import {GROUP_DIRECT_RECEIPTS,groupHasReceipt} from './group-direct-receipts.js';
 import { GROUP_QUEUE_PROTOCOL } from '../../protocol/src/group-queue.js';
 
+import {DiskGroupState,GROUP_STATE_PROTOCOL,GROUP_STATE_PATHS} from './group-state.js';
+
 const BODY_LIMIT = 192 * 1024;
-const queueCodes = new Set(['invalid_group_batch','invalid_group_seal','group_queue_conflict','invalid_recipient_grant','invalid_envelope', 'invalid_ack', 'message_conflict', 'mailbox_full', 'courier_disabled', 'invalid_courier_job', 'invalid_courier_route', 'invalid_courier_author', 'invalid_courier_signature', 'invalid_attachment', 'invalid_attachment_part', 'attachment_conflict', 'attachment_incomplete', 'attachment_denied', 'attachment_digest_mismatch']);
-const deniedCodes = new Set(['group_queue_denied','unauthorized', 'not_owner', 'not_member', 'sender_not_allowed', 'invalid_pair_code', 'already_paired', 'member_removal_pending']);
+const queueCodes = new Set(['invalid_group_state','group_state_conflict','invalid_group_batch','invalid_group_seal','group_queue_conflict','invalid_recipient_grant','invalid_envelope', 'invalid_ack', 'message_conflict', 'mailbox_full', 'courier_disabled', 'invalid_courier_job', 'invalid_courier_route', 'invalid_courier_author', 'invalid_courier_signature', 'invalid_attachment', 'invalid_attachment_part', 'attachment_conflict', 'attachment_incomplete', 'attachment_denied', 'attachment_digest_mismatch']);
+const deniedCodes = new Set(['group_state_denied','group_queue_denied','unauthorized', 'not_owner', 'not_member', 'sender_not_allowed', 'invalid_pair_code', 'already_paired', 'member_removal_pending']);
 // Hosting may decorate HTTP Server.address / Socket.remoteAddress with proxy
 // metadata. Local management must use the underlying net listener/peer instead.
 const listenerAddress = server => NetServer.prototype.address.call(server);
@@ -62,6 +64,11 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
   const mailboxes = await new Mailboxes(directory, mailbox, state, { maxBytes, maxMessages, now }).initialize();
   const courier = await new Courier(directory, { maxBytes, maxMessages, maxFiles, maxFilesPerProfile, relay: courierRelay, testRelay, secretProtector, lanEnabled: signalingEnabled && localRouteScope === 'lan', localInternetEnabled: signalingEnabled && localRouteScope === 'internet',
     serialize, authorize: address => !state.failed && state.value.members.some(member => member.address === address) }).initialize();
+  let groupState;
+  try{groupState=await new DiskGroupState(join(directory,'group-state'),{verify:verifyCourierSignature,
+    authorize:address=>!state.failed&&state.value.members.some(member=>member.address===address),
+    maxBytes:Math.min(8*1024*1024,Math.floor(maxBytes/4)),available:()=>maxBytes-totalStats().bytes}).initialize();}
+  catch(error){await courier.close();throw error;}
   let notificationWakes=null;
   try{notificationWakes=await new NotificationWakes(directory,{origins,now,permitted:(address,to,input)=>{
     if(state.failed||!state.value.members.some(member=>member.address===address))return false;
@@ -85,6 +92,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
     }),
     sign: (purpose, body) => courier.sign(purpose, body), availableBytes: () => maxBytes - totalStats().bytes }).initialize();
   const finishRemoval = async address => {
+    await groupState.removeOwner(address);
     await prekeys.removeOwner(address);
     await devices.removeOwner(address);
     await courier.removeMember(address); await mailboxes.remove(address);
@@ -94,10 +102,10 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
   // opening any listener or route; re-pairing cannot resurrect old queued data.
   for (const address of [...state.value.pendingRemovals]) await finishRemoval(address);
   const totalStats = () => ({ ...mailboxes.stats(), messages: mailboxes.stats().messages + courier.box.stats().messages + courier.groups.stats().messages + devices.stats().messages,
-    bytes: mailboxes.stats().bytes + courier.box.stats().bytes + courier.groups.stats().bytes + courier.attachments.stats().bytes + devices.stats().bytes + prekeys.stats().bytes });
+    bytes: groupState.stats().bytes + mailboxes.stats().bytes + courier.box.stats().bytes + courier.groups.stats().bytes + courier.attachments.stats().bytes + devices.stats().bytes + prekeys.stats().bytes });
   if (totalStats().bytes > maxBytes) { await courier.close(); throw new Error('mailbox_disk_limit'); }
   courier.start();
-  const auth = new NodeAuth(state.value.nodeId, now, panel ? ['/admin/connect/approve'] : []);
+  const auth = new NodeAuth(state.value.nodeId, now, [...GROUP_STATE_PATHS,...(panel ? ['/admin/connect/approve'] : [])]);
   const registry = createSignalingRegistry();
   const publicServers = [], signalingServers = [];
   let pairCode = randomBytes(16).toString('hex'), pairExpires = now() + 10 * 60_000;
@@ -167,7 +175,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
       }
       if (request.method !== 'POST' || !['/node/challenge', '/node/pair', '/node/join', '/mailbox/put', '/mailbox/list', '/mailbox/receipts',
         '/mailbox/ack', '/mailbox/grant', '/mailbox/revoke', '/mailbox/status', '/outbox/put', '/outbox/status', '/outbox/list', '/outbox/receipts', '/outbox/outcomes', '/outbox/cancel', '/outbox/route', '/outbox/file/start', '/outbox/file/part', '/outbox/file/cancel',
-          '/inbox/list', '/inbox/ack', '/inbox/file/parts', '/group-inbox/list', '/group-inbox/parts', '/group-inbox/ack', '/outbox/group/start', '/outbox/group/put', '/outbox/group/receipts', '/outbox/group/status', '/outbox/group/cancel', ...RECIPIENT_INBOX_PATHS, ...COURIER_PREKEY_PATHS, ...DEVICE_PATHS, ...(panel ? ['/admin/connect/approve'] : [])].includes(request.url)) {
+          '/inbox/list', '/inbox/ack', '/inbox/file/parts', '/group-inbox/receipts', '/group-inbox/list', '/group-inbox/parts', '/group-inbox/ack', '/outbox/group/start', '/outbox/group/put', '/outbox/group/receipts', '/outbox/group/status', '/outbox/group/cancel', ...GROUP_STATE_PATHS, ...RECIPIENT_INBOX_PATHS, ...COURIER_PREKEY_PATHS, ...DEVICE_PATHS, ...(panel ? ['/admin/connect/approve'] : [])].includes(request.url)) {
         json(response, 404, { error: 'not_found' }); return;
       }
       if (request.headers['content-type'] !== 'application/json') { json(response, 415, { error: 'json_required' }); return; }
@@ -181,6 +189,8 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
       const identity = await auth.verify(proof, request.method, request.url, bytes);
       const result = await serialize(async () => {
         if (closing || state.failed) throw new Error('node_unavailable');
+        if(request.url==='/group-state/list')return groupState.list(identity.address,body.cursor??'');
+        if(request.url==='/group-state/put')return groupState.put(identity.address,body.value);
         if (DEVICE_PATHS.includes(request.url)) return devices.handle(request.url, identity, body);
         if (panel && request.url === '/admin/connect/approve') return panel.approve(identity, body, state.value.nodeId);
         if(request.url.startsWith('/prekeys/')){
@@ -194,12 +204,22 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
         }
         if(request.url.startsWith('/group-inbox/')) {
           await courier.sweepQueue();
-          if(request.url==='/group-inbox/list') return courier.inbox(identity.address,body,localRouteScope,undefined,true);
+          if(request.url==='/group-inbox/list') return {...await courier.inbox(identity.address,body,localRouteScope,undefined,true),groupReceiptProtocol:'automesh-group-receipts-v1'};
+          if(request.url==='/group-inbox/receipts'){
+            if(body.ownReceipts!==undefined&&(!Array.isArray(body.ownReceipts)||body.ownReceipts.length>8))throw Error('invalid_group_batch');
+            for(const value of body.ownReceipts??[]){
+              const record=courier.groups.records.get(String(value.id).replaceAll('-',''));
+              if(record?.seal.body.lanOnly&&localRouteScope!=='lan')continue;
+              await courier.groups.recordOwnDirect(identity.address,value.id,value.receipt);
+            }
+            return {protocol:GROUP_QUEUE_PROTOCOL,objects:courier.groups.receiptStatus(identity.address,body.ids,localRouteScope)};
+          }
           if(request.url==='/group-inbox/parts') {
             const ref=courier.attachments.records.get(body?.request?.body?.id);
             if(!ref?.job?.groupObject)throw Error('group_queue_denied');
             return courier.inboxParts(identity.address,body,localRouteScope);
           }
+          if(body.directReceipt)await courier.groups.recordOwnDirect(identity.address,body.id,body.directReceipt);
           return courier.groups.acknowledge(identity.address,body.id,body.receipt);
         }
         if(RECIPIENT_INBOX_PATHS.includes(request.url)){
@@ -257,7 +277,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
               record.sender === identity.address && record.status === 'stored').map(record => record.id);
             storedIds.push(...[...courier.groups.records.values()].filter(r=>r.owner===identity.address&&r.status==='stored').map(r=>r.id.replaceAll('-','')));
             const shared=courier.groups.stats(identity.address), allShared=courier.groups.stats(), legacy=courier.box.quota(identity.address);
-            return {...profile,storedIds,prekeyProtocol:COURIER_PREKEY_PROTOCOL,prekeyPeers:prekeys.summary(identity.address),
+            return {...profile,storedIds,groupStateProtocol:GROUP_STATE_PROTOCOL,groupState:groupState.stats(identity.address),prekeyProtocol:COURIER_PREKEY_PROTOCOL,prekeyPeers:prekeys.summary(identity.address),
               groupDirectReceipts:GROUP_DIRECT_RECEIPTS,
               ...(notificationWakes?{notificationProtocol:NOTIFICATION_WAKE_PROTOCOL,groupNotificationProtocol:GROUP_NOTIFICATION_WAKE,notificationProviders:notificationWakes.providers}:{}),
               quota:{protocol:'automesh-queue-quota-v1',profileFiles:profile.attachments.files,profileFileBytes:profile.attachments.bytes,
@@ -338,7 +358,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
       json(response, 200, result);
     } catch (error) {
       const code = error.message;
-      const safe = queueCodes.has(code) || deniedCodes.has(code) || ['device_denied', 'device_capacity', 'device_policy_conflict', 'device_keys_unavailable',
+      const safe = queueCodes.has(code) || deniedCodes.has(code) || ['invalid_group_direct_receipt', 'invalid_group_state', 'group_state_conflict', 'group_state_denied', 'device_denied', 'device_capacity', 'device_policy_conflict', 'device_keys_unavailable',
         'invalid_device_signature', 'invalid_device_roster', 'invalid_device_authority', 'invalid_device_object',
         'prekey_denied','prekey_capacity','prekeys_unavailable','invalid_prekey','invalid_prekey_lifetime','invalid_prekey_source','invalid_prekey_request','prekey_conflict',
         'invalid_challenge', 'too_many_challenges', 'invalid_sender', 'sender_limit', 'member_limit', 'body_limit', 'rate_limit'].includes(code);

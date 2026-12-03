@@ -224,3 +224,26 @@ test('HTTP group wakes start only after full file commit and exclude verified P2
   await api(charlie,'/group-inbox/ack',{id:value.id,receipt:await receipt(alice,charlie,value)});
   assert.equal(service.courier.attachments.stats().files,0);
 });
+
+test('original recipients submit only their own full proof and reconcile two nodes without resurrecting terminal payloads',async()=>{
+  const [a,b]=await Promise.all([courier(),courier()]),users=await Promise.all([identity(),identity(),identity()]),outsider=await identity();
+  const {value,part}=await batch(a,users,{file:true});
+  const second={...value,courier:b.address,signatures:{}};
+  for(const peer of users.slice(1))second.signatures[peer.address]=(await sign(users[0],'job',groupQueueBody(second,peer.address))).signature;
+  for(const [node,copy]of [[a,value],[b,second]]){
+    await node.groups.start(users[0].address,copy);await node.attachments.put(users[0].address,value.seal.body.attachment.id,0,part.toString('base64url'));await node.groups.commit(users[0].address,copy);
+  }
+  const first=await directReceipt(users[1],value.seal),last=await directReceipt(users[2],value.seal);
+  assert.equal(await a.groups.recordOwnDirect(outsider.address,value.id,first),undefined);
+  await assert.rejects(a.groups.recordOwnDirect(users[1].address,value.id,last),/group_queue_denied/);
+  await assert.rejects(a.groups.recordOwnDirect(users[1].address,value.id,await directReceipt(users[1],value.seal,'read')));
+  await a.groups.recordOwnDirect(users[1].address,value.id,first);await b.groups.recordOwnDirect(users[2].address,value.id,last);
+  assert.deepEqual(a.groups.receiptStatus(outsider.address,[value.id],'internet'),[]);
+  const states=[a,b].map(node=>node.groups.receiptStatus(users[1].address,[value.id],'internet')[0]);
+  const proofs=states.flatMap(s=>Object.values(s.directReceipts));assert.equal(proofs.length,2);
+  for(const [node,copy]of [[a,value],[b,second]]){
+    await node.groups.recordDirect(users[0].address,value.id,proofs);assert.equal(node.attachments.stats().files,0);
+    const result=await node.groups.start(users[0].address,copy);assert.equal(result.status,'acknowledged');assert.equal(node.attachments.stats().files,0);
+    await node.groups.recordOwnDirect(users[1].address,value.id,first);assert.equal(node.attachments.stats().files,0);
+  }
+});

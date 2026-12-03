@@ -1,4 +1,19 @@
-# 0.4.24 — Group upload-ready notifications (unreleased)
+# 0.4.25 — Durable group recovery and delivery reconciliation
+
+- Retain identity-signed group state and encrypted private checkpoints with
+  monotonic epoch/revision checks, recipient-scoped access and atomic writes.
+- Permit original guests to submit only their own bounded recovery/leave intent
+  against an existing signed roster; this does not enroll a node profile.
+- Keep recovery storage separate from message/file slots and bound its bytes,
+  objects and per-profile usage. Retire a membership transition only after all
+  addressed accounts have newer signed private checkpoints.
+- Reconcile portable full-file receipts, including terminal records. Share
+  authenticated receipt metadata with original recipients so independent nodes
+  can stop and release already-received payloads without resurrecting uploads.
+- Preserve the original send audience, seven-day payload expiry, one-hour idle
+  partial-upload expiry and strict file/card receipt distinction.
+
+# 0.4.24 — Group upload-ready notifications
 
 - Queue client-signed group notifications only after the complete message/file is
   stored, for original recipients still waiting for a full copy.

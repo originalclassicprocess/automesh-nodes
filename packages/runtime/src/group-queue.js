@@ -160,12 +160,27 @@ export class DiskGroupQueue {
     if(!r||!r.seal.body.members.includes(owner)||!this.authorize(owner)||!Array.isArray(receipts)||receipts.length>9)throw Error('group_queue_denied');
     const directReceipts={...r.directReceipts};
     for(const receipt of receipts){await verifyDirectReceipt(r,receipt);directReceipts[receipt.by]=receipt;}
-    if(!active(r))return this.result(r);
+    if(!active(r)){await this.write({...r,directReceipts});return this.result(this.records.get(key(id)));}
     const next={...r,directReceipts};
     if(groupQueueRecipients(r.seal).every(peer=>groupHasReceipt(next,peer)))await this.terminal(next,'acknowledged');
     else await this.write(next);
     return this.result(this.records.get(key(id)));
   });}
+  recordOwnDirect(peer,id,proof){return this.serialized(async()=>{
+    this.assertReady();const r=this.records.get(key(id));
+    if(!r||!this.authorize(r.owner)||!r.seal.body.members.includes(peer))return;
+    if(proof?.by!==peer)throw Error('group_queue_denied');await verifyDirectReceipt(r,proof);
+    if(r.directReceipts?.[peer])return this.result(r);
+    const next={...r,directReceipts:{...r.directReceipts,[peer]:proof}};
+    if(active(r)&&groupQueueRecipients(r.seal).every(p=>groupHasReceipt(next,p)))await this.terminal(next,'acknowledged');
+    else await this.write(next);
+    return this.result(this.records.get(key(id)));
+  });}
+  receiptStatus(peer,ids,scope){
+    if(!Array.isArray(ids)||ids.length>8||new Set(ids.map(key)).size!==ids.length)throw Error('invalid_group_batch');
+    return ids.flatMap(id=>{const r=this.records.get(key(id));return r&&this.authorize(r.owner)&&r.seal.body.members.includes(peer)&&
+      (!r.seal.body.lanOnly||scope==='lan')?[this.result(r)]:[];});
+  }
   acknowledge(peer,id,text) { return this.serialized(async()=>{
     this.assertReady();const r=this.records.get(key(id));
     if(!r || !this.authorize(r.owner)) throw Error('group_queue_denied');
