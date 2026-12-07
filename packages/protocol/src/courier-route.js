@@ -1,3 +1,4 @@
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from "./identity-profile.js";
 import { isValidAccountId } from './bech32m.js';
 
 export const COURIER_ROUTE_PROTOCOL = 'automesh-courier-route-v1';
@@ -29,8 +30,8 @@ export function validateCourierRoute(route, recipient, sender, now = Date.now())
       !Number.isSafeInteger(b.issuedAt) || b.issuedAt < 0 || b.issuedAt > now + 300000 ||
       !Number.isSafeInteger(b.expiresAt) || b.expiresAt <= now || b.expiresAt <= b.issuedAt ||
       b.expiresAt - b.issuedAt > COURIER_ROUTE_TTL ||
-      typeof route.publicKey !== 'string' || !/^04[a-f0-9]{128}$/.test(route.publicKey) ||
-      typeof route.signature !== 'string' || !/^[a-f0-9]{128}$/.test(route.signature) || JSON.stringify(route).length > 2048)
+      typeof route.publicKey !== 'string' || !isIdentityPublicKeyHex(route.publicKey) ||
+      typeof route.signature !== 'string' || !isIdentitySignatureHex(route.signature) || JSON.stringify(route).length > (route.publicKey.length === 130 ? 2048 : 16384))
     throw new Error('invalid_courier_route');
   publicCourierSignal(b.signalingUrl);
   return route;

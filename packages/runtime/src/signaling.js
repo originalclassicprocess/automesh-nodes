@@ -1,3 +1,5 @@
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from "../../protocol/src/identity-profile.js";
+import { verifyIdentitySignature } from '../../protocol/src/identity-signature.js';
 import { randomBytes, webcrypto } from 'node:crypto';
 import WebSocket, { WebSocketServer } from 'ws';
 import { isValidAccountId } from '../../protocol/src/bech32m.js';
@@ -62,17 +64,12 @@ export function createSignalingServer({
   }
 
   async function verifyRegistration(address, challenge, publicKeyHex, signatureHex) {
-    if (!/^04[0-9a-fA-F]{128}$/.test(publicKeyHex) || !/^[0-9a-fA-F]{128}$/.test(signatureHex)) return false;
+    if (!isIdentityPublicKeyHex(publicKeyHex) || !isIdentitySignatureHex(signatureHex)) return false;
     const publicKeyBytes = new Uint8Array(Buffer.from(publicKeyHex, 'hex'));
     if (await accountIdFromPublicKey(publicKeyBytes, webcrypto.subtle) !== address) return false;
     try {
-      const publicKey = await webcrypto.subtle.importKey(
-        'raw', publicKeyBytes, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'],
-      );
-      return await webcrypto.subtle.verify(
-        { name: 'ECDSA', hash: 'SHA-256' }, publicKey,
-        Buffer.from(signatureHex, 'hex'), registrationProofBytes(address, challenge),
-      );
+      return await verifyIdentitySignature(publicKeyBytes, registrationProofBytes(address, challenge),
+        new Uint8Array(Buffer.from(signatureHex, 'hex')), webcrypto.subtle);
     } catch {
       return false;
     }
@@ -257,8 +254,8 @@ export function createSignalingServer({
         if (msg.type === 'courier_delivery') {
           try { validateCourierJob(msg.job, myAddress); } catch { send(ws, { type: 'error', reason: 'invalid_courier_job' }); return; }
           if (msg.job.body.to !== msg.to || msg.hop?.body?.courier !== myAddress || msg.hop.body.id !== msg.job.body.id ||
-              JSON.stringify(msg.hop).length > 2048) { send(ws, { type: 'error', reason: 'invalid_courier_hop' }); return; }
-        } else if (typeof msg.id !== 'string' || !/^[a-f0-9]{32}$/.test(msg.id) || typeof msg.receipt !== 'string' || msg.receipt.length > 2048) {
+              JSON.stringify(msg.hop).length > 16384) { send(ws, { type: 'error', reason: 'invalid_courier_hop' }); return; }
+        } else if (typeof msg.id !== 'string' || !/^[a-f0-9]{32}$/.test(msg.id) || typeof msg.receipt !== 'string' || msg.receipt.length > 16384) {
           send(ws, { type: 'error', reason: 'invalid_courier_receipt' }); return;
         }
         const target = peers.get(msg.to);

@@ -1,3 +1,4 @@
+import { isIdentityPublicKeyHex } from "../../protocol/src/identity-profile.js";
 import { readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -19,7 +20,7 @@ export class NodeState {
     }
     const state = this.value;
     if (state.version !== 1 || !/^[a-f0-9]{32}$/.test(state.nodeId) || (state.panelInitialized !== undefined && state.panelInitialized !== true) ||
-        (state.owner !== null && (!isValidAccountId(state.owner?.address) || !/^04[a-f0-9]{128}$/.test(state.owner?.publicKey))) ||
+        (state.owner !== null && (!isValidAccountId(state.owner?.address) || !isIdentityPublicKeyHex(state.owner?.publicKey))) ||
         !Array.isArray(state.senders) || state.senders.length > 50 || state.senders.some(id => !isValidAccountId(id))) throw new Error('corrupt_node_state');
     let migrated = false;
     if (state.members === undefined) {
@@ -28,7 +29,7 @@ export class NodeState {
     }
     if (!Array.isArray(state.members) || state.members.length > 8 ||
         new Set(state.members.map(member => member?.address)).size !== state.members.length ||
-        state.members.some(member => !isValidAccountId(member?.address) || !/^04[a-f0-9]{128}$/.test(member.publicKey) ||
+        state.members.some(member => !isValidAccountId(member?.address) || !isIdentityPublicKeyHex(member.publicKey) ||
           !Array.isArray(member.senders) || member.senders.length > 50 || member.senders.some(id => !isValidAccountId(id))) ||
         (state.owner && !state.members.some(member => member.address === state.owner.address && member.publicKey === state.owner.publicKey)) ||
         (!state.owner && state.members.length)) throw new Error('corrupt_node_state');

@@ -1,3 +1,6 @@
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from "../../protocol/src/identity-profile.js";
+import { verifyIdentitySignature } from '../../protocol/src/identity-signature.js';
+import { createPqNodeIdentity } from './pq-identity.js';
 import {groupHasReceipt} from './group-direct-receipts.js';
 import { webcrypto, createHash } from 'node:crypto';
 import { readFile, lstat } from 'node:fs/promises';
@@ -20,11 +23,10 @@ import { publicLookup } from './public-lookup.js';
 const hex = value => Buffer.from(value).toString('hex');
 const digest = value => createHash('sha256').update(value).digest('hex');
 export async function verifyCourierSignature(value, purpose, address) {
-  if (!value || !/^04[a-f0-9]{128}$/.test(value.publicKey) || !/^[a-f0-9]{128}$/.test(value.signature)) throw new Error('invalid_courier_signature');
+  if (!value || !isIdentityPublicKeyHex(value.publicKey) || !isIdentitySignatureHex(value.signature)) throw new Error('invalid_courier_signature');
   const bytes = Buffer.from(value.publicKey, 'hex');
   if (await accountIdFromPublicKey(bytes, webcrypto.subtle) !== address) throw new Error('invalid_courier_signature');
-  const key = await webcrypto.subtle.importKey('raw', bytes, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-  if (!await webcrypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, Buffer.from(value.signature, 'hex'), courierBytes(purpose, value.body)))
+  if (!await verifyIdentitySignature(new Uint8Array(bytes), courierBytes(purpose, value.body), new Uint8Array(Buffer.from(value.signature, 'hex')), webcrypto.subtle))
     throw new Error('invalid_courier_signature');
 }
 // Separate node key; never derived from a member's mnemonic or identity key.
@@ -58,18 +60,27 @@ export class Courier {
   }
   async initialize() {
     const path = join(this.directory, 'courier-key.json'); let saved;
-    try { const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink() || info.size > 4096) throw new Error('corrupt_courier_key');
+    try { const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink() || info.size > 16384) throw new Error('corrupt_courier_key');
       saved = JSON.parse(await readFile(path, 'utf8'));
       if (saved.protection) saved = await openSecret(saved, COURIER_PURPOSE, this.secretProtector);
     } catch (error) { if (error.code !== 'ENOENT') throw error;
-      const pair = await webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
-      saved = { publicKey: hex(await webcrypto.subtle.exportKey('raw', pair.publicKey)),
-        privateKey: Buffer.from(await webcrypto.subtle.exportKey('pkcs8', pair.privateKey)).toString('base64') };
+      const seed = webcrypto.getRandomValues(new Uint8Array(32));
+      try { this.pqIdentity = await createPqNodeIdentity(seed); saved = { version: 2, seed: Buffer.from(seed).toString('base64url'), publicKey: hex(this.pqIdentity.publicKey) }; }
+      finally { seed.fill(0); }
     }
-    if (!/^04[a-f0-9]{128}$/.test(saved.publicKey) || typeof saved.privateKey !== 'string' || saved.privateKey.length > 1024) throw new Error('corrupt_courier_key');
+    if (!isIdentityPublicKeyHex(saved.publicKey)) throw new Error('corrupt_courier_key');
+    if (saved.version === 2) {
+      if (typeof saved.seed !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(saved.seed)) throw Error('corrupt_courier_key');
+      const seed = new Uint8Array(Buffer.from(saved.seed, 'base64url'));
+      try { this.pqIdentity ??= await createPqNodeIdentity(seed); }
+      finally { seed.fill(0); }
+      if (hex(this.pqIdentity.publicKey) !== saved.publicKey) throw Error('corrupt_courier_key');
+    } else {
+      if (typeof saved.privateKey !== 'string' || saved.privateKey.length > 1024) throw new Error('corrupt_courier_key');
+      this.privateKey = await webcrypto.subtle.importKey('pkcs8', Buffer.from(saved.privateKey, 'base64'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+    }
     this.publicKey = saved.publicKey;
     this.address = await accountIdFromPublicKey(Buffer.from(saved.publicKey, 'hex'), webcrypto.subtle);
-    this.privateKey = await webcrypto.subtle.importKey('pkcs8', Buffer.from(saved.privateKey, 'base64'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
     const proof = await this.sign('key-check', {}); await verifyCourierSignature(proof, 'key-check', this.address);
     const protectedKey = await sealSecret(saved, COURIER_PURPOSE, this.secretProtector);
     await openSecret(protectedKey, COURIER_PURPOSE, this.secretProtector);
@@ -171,7 +182,8 @@ export class Courier {
     }
   }
   async sign(purpose, body) { return { body, publicKey: this.publicKey,
-    signature: hex(await webcrypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, this.privateKey, courierBytes(purpose, body))) }; }
+    signature: hex(await this.signBytes(courierBytes(purpose, body))) }; }
+  async signBytes(data) { return this.pqIdentity ? this.pqIdentity.sign(data) : webcrypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, this.privateKey, data); }
   async put(sender, job) {
     if (!this.enabled || (job?.body?.lanOnly && !this.lanEnabled)) throw new Error('courier_disabled');
     validateCourierJob(job, this.address); if (job.body.from !== sender) throw new Error('invalid_courier_author');
@@ -251,7 +263,7 @@ export class Courier {
         if (!registered) {
           if (msg.type === 'register_challenge' && msg.address === this.address && !challenged && /^[a-f0-9]{64}$/.test(msg.challenge)) {
             challenged = true;
-            const signature = hex(await webcrypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, this.privateKey, registrationProofBytes(this.address, msg.challenge)));
+            const signature = hex(await this.signBytes(registrationProofBytes(this.address, msg.challenge)));
             if (this.active && route.ws === ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'register_proof', address: this.address, publicKey: this.publicKey, signature }));
           } else if (msg.type === 'registered' && challenged && msg.address === this.address) {
             if (msg.courierProtocol !== COURIER_PROTOCOL) { route.status = 'relay_outdated'; ws.close(); return; }
@@ -317,7 +329,7 @@ export class Courier {
     for (const route of this.routes.values()) for (const id of route.lastSent.keys()) if(!pending.has(id)) route.lastSent.delete(id);
   }
   async acceptReceipt(msg) {
-    if (!isValidAccountId(msg.from) || typeof msg.receipt !== 'string' || msg.receipt.length > 2048 || !/^[a-f0-9]{32}$/.test(msg.id)) return;
+    if (!isValidAccountId(msg.from) || typeof msg.receipt !== 'string' || msg.receipt.length > 16384 || !/^[a-f0-9]{32}$/.test(msg.id)) return;
     if(this.groups.records.has(msg.id)) {await this.groups.acknowledge(msg.from,msg.id,msg.receipt);await this.flush();return;}
     const record = this.box.records.get(msg.id); if (!record || record.status !== 'stored') return;
     const job = this.decode(record); const receipt = JSON.parse(msg.receipt); const b = receipt?.body;
@@ -376,7 +388,7 @@ export class Courier {
   }
   async acknowledgeInbox(address, body, sender) {
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9]{32}$/.test(body.id) ||
-        typeof body.receipt !== 'string' || body.receipt.length > 2048) throw new Error('invalid_courier_receipt');
+        typeof body.receipt !== 'string' || body.receipt.length > 16384) throw new Error('invalid_courier_receipt');
     const shared=this.groups.records.get(body.id);
     if(shared) {
       if(sender&&shared.owner!==sender)throw Error('group_queue_denied');
@@ -452,5 +464,5 @@ export class Courier {
       localInternet: this.routes.get('local-internet')?.status ?? 'disabled' } }; }
   async close() { this.active = false; clearInterval(this.timer);
     for (const route of this.routes.values()) { route.ready = false; clearTimeout(route.reconnect); route.ws?.terminate(); }
-    await this.chain; await this.box.chain; await this.groups.chain; await this.attachments.chain; this.privateKey = null; }
+    await this.chain; await this.box.chain; await this.groups.chain; await this.attachments.chain; this.privateKey = null; this.pqIdentity?.close(); this.pqIdentity = null; }
 }

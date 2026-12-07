@@ -1,16 +1,17 @@
 import { isValidAccountId } from './bech32m.js';
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from './identity-profile.js';
 import { COURIER_PROTOCOL, COURIER_TTL, courierId } from './courier-protocol.js';
 import { validateAttachment } from './attachment-protocol.js';
 
 export const GROUP_QUEUE_PROTOCOL = 'automesh-group-queue-v1';
-export const GROUP_QUEUE_MAX_PACKET = 12 * 1024;
+export const GROUP_QUEUE_MAX_PACKET = 80 * 1024;
 export const GROUP_QUEUE_MAX_MEMBERS = 10;
 export const GROUP_QUEUE_PATHS = ['/outbox/group/start','/outbox/group/put','/outbox/group/status','/outbox/group/cancel','/outbox/group/receipts',
   '/group-inbox/receipts','/group-inbox/list','/group-inbox/parts','/group-inbox/ack'];
 /** @param {unknown} value @param {number} size */
 const hex = (value, size) => typeof value === 'string' && new RegExp(`^[a-f0-9]{${size}}$`).test(value);
 /** @param {any} value */
-const signed = value => value && typeof value === 'object' && hex(value.publicKey, 130) && value.publicKey.startsWith('04') && hex(value.signature, 128);
+const signed = value => value && typeof value === 'object' && isIdentityPublicKeyHex(value.publicKey) && isIdentitySignatureHex(value.signature);
 
 // This author signature travels with the MLS ciphertext. A relay cannot change
 // the original audience, file digest or deadline, or authorize a new member.
@@ -65,10 +66,10 @@ export function validateGroupBatch(batch, courier, now = Date.now()) {
       typeof batch.packet !== 'string' || batch.packet.length > GROUP_QUEUE_MAX_PACKET || !/^[A-Za-z0-9_-]+$/.test(batch.packet) ||
       !Number.isSafeInteger(batch.expiresAt) || batch.expiresAt <= now || batch.expiresAt > now + COURIER_TTL + 300000 ||
       batch.expiresAt !== batch.seal.body.expiresAt || batch.lanOnly !== batch.seal.body.lanOnly ||
-      !hex(batch.publicKey,130) || !batch.publicKey.startsWith('04') || !batch.signatures || typeof batch.signatures !== 'object' || Array.isArray(batch.signatures))
+      !isIdentityPublicKeyHex(batch.publicKey) || !batch.signatures || typeof batch.signatures !== 'object' || Array.isArray(batch.signatures))
     throw Error('invalid_group_batch');
   const recipients = groupQueueRecipients(batch.seal), keys = Object.keys(batch.signatures);
-  if (keys.length !== recipients.length || keys.some(peer => !recipients.includes(peer) || !hex(batch.signatures[peer],128)))
+  if (keys.length !== recipients.length || keys.some(peer => !recipients.includes(peer) || !isIdentitySignatureHex(batch.signatures[peer])))
     throw Error('invalid_group_batch');
   return batch;
 }

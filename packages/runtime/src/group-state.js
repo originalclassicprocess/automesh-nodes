@@ -1,3 +1,4 @@
+import { validIdentityBase64 } from '../../protocol/src/identity-profile.js';
 import {createHash} from 'node:crypto';
 import {readdir,readFile,lstat,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -16,11 +17,11 @@ export function validateGroupState(value){
     !Number.isSafeInteger(b.epoch)||b.epoch<1||!Number.isSafeInteger(b.revision)||b.revision<1||
     !Array.isArray(b.members)||b.members.length<1||b.members.length>10||new Set(b.members).size!==b.members.length||
     !b.members.every(isValidAccountId)||!b.members.includes(b.from)||
-    b.kind==='checkpoint'&&(b.members.length!==1||b.epoch!==1||!Number.isSafeInteger(b.stateEpoch)||b.stateEpoch<1)||size(value)>160000)throw Error('invalid_group_state');
+    b.kind==='checkpoint'&&(b.members.length!==1||b.epoch!==1||!Number.isSafeInteger(b.stateEpoch)||b.stateEpoch<1)||size(value)>3*1024*1024)throw Error('invalid_group_state');
   if(b.kind==='roster'){
     if(b.members.length<2||b.iv!==undefined||b.cipher!==undefined||b.repair!==undefined||b.intent!==undefined)throw Error('invalid_group_state');
   }else if(b.kind==='repair'){
-    const r=b.repair,mls=v=>typeof v==='string'&&v.length>=4&&v.length<=28000&&v.length%4===0&&/^[A-Za-z0-9+/]+={0,2}$/.test(v);
+    const r=b.repair,mls=v=>typeof v==='string'&&v.length>=4&&v.length<=1024*1024&&v.length%4===0&&/^[A-Za-z0-9+/]+={0,2}$/.test(v);
     if(!r||!isValidAccountId(r.to)||(r.type==='request'&&(b.members.length!==2||b.members[0]!==b.from||b.members[1]!==r.to))||!b.members.includes(r.to)||b.epoch!==1||b.iv!==undefined||b.cipher!==undefined)throw Error('invalid_group_state');
     if(r.type==='request'){
       if(!uuid(r.id)||!Number.isSafeInteger(r.epoch)||r.epoch<1||!/^[a-f0-9]{64}$/.test(r.context)||!mls(r.packet))throw Error('invalid_group_state');
@@ -31,8 +32,8 @@ export function validateGroupState(value){
     }else throw Error('invalid_group_state');
   }else if(b.kind==='leave'){
     const i=b.intent;if(i?.type!=='group-leave'||i.group!==b.group||!Number.isSafeInteger(i.epoch)||i.epoch<1||!isValidAccountId(i.by)||!b.members.includes(i.by)||
-      typeof i.proof?.publicKey!=='string'||i.proof.publicKey.length!==88||typeof i.proof?.signature!=='string'||i.proof.signature.length!==88||b.epoch!==1||b.iv!==undefined||b.cipher!==undefined)throw Error('invalid_group_state');
-  }else if(!encoded(b.iv,16,16)||!encoded(b.cipher,22,150000)||b.repair!==undefined)throw Error('invalid_group_state');
+      !validIdentityBase64(i.proof?.publicKey,i.proof?.signature)||b.epoch!==1||b.iv!==undefined||b.cipher!==undefined)throw Error('invalid_group_state');
+  }else if(!encoded(b.iv,16,16)||!encoded(b.cipher,22,3*1024*1024)||b.repair!==undefined)throw Error('invalid_group_state');
   return b;
 }
 // Checkpoints contain one account's encrypted MLS state. Controls contain only
@@ -49,7 +50,7 @@ export class DiskGroupState {
       if(/^\.pending-[a-f0-9]{32}$/.test(name)){await unlink(join(this.directory,name));continue;}
       if(!/^[a-f0-9]{64}\.json$/.test(name)||this.records.size>=8192)throw Error('corrupt_group_state');
       const path=join(this.directory,name),info=await lstat(path);
-      if(!info.isFile()||info.isSymbolicLink()||info.size>160000)throw Error('corrupt_group_state');
+      if(!info.isFile()||info.isSymbolicLink()||info.size>3*1024*1024)throw Error('corrupt_group_state');
       const record=JSON.parse(await readFile(path,'utf8')),body=validateGroupState(record.value);
       if(groupStateKey(body)+'.json'!==name||!isValidAccountId(record.custodian))throw Error('corrupt_group_state');
       await this.verify(record.value,'group-state',body.from);this.records.set(name.slice(0,-5),record);
@@ -117,7 +118,7 @@ export class DiskGroupState {
     const rows=[...this.records].filter(([id,r])=>id>cursor&&this.authorize(r.custodian)&&r.value.body.members.includes(actor))
       .sort(([a],[b])=>a.localeCompare(b));
     const records=[];let bytes=0,last='';
-    for(const [id,r]of rows){if(records.length>=4||bytes+size(r.value)>180000)break;
+    for(const [id,r]of rows){if(records.length>=4||records.length>0&&bytes+size(r.value)>3*1024*1024)break;
       records.push(r.value);bytes+=size(r.value);last=id;}
     return {protocol:GROUP_STATE_PROTOCOL,records:structuredClone(records),cursor:rows.length>records.length?last:''};
   }

@@ -47,7 +47,7 @@ export function validAttachmentRequest(value) {
     Number.isSafeInteger(b.index) && b.index >= 0 && b.index < Math.ceil(FILE_POLICY_BYTES / ATTACHMENT_CHUNK_BYTES) &&
     matches(b.requestId, /^[a-f0-9]{32}$/) && Number.isSafeInteger(b.expiresAt) &&
     b.expiresAt > Date.now() && b.expiresAt <= Date.now() + 60000 &&
-    matches(value.publicKey, /^04[a-f0-9]{128}$/) && matches(value.signature, /^[a-f0-9]{128}$/);
+    isIdentityPublicKeyHex(value.publicKey) && isIdentitySignatureHex(value.signature);
 }
 /** @param {any} msg */
 export function validAttachmentChunk(msg) {
@@ -55,3 +55,4 @@ export function validAttachmentChunk(msg) {
     Number.isSafeInteger(msg.index) && msg.index >= 0 && msg.index < Math.ceil(FILE_POLICY_BYTES / ATTACHMENT_CHUNK_BYTES) &&
     typeof msg.cipher === 'string' && msg.cipher.length >= 22 && msg.cipher.length <= Math.ceil((ATTACHMENT_CHUNK_BYTES + 16) * 4 / 3) && /^[A-Za-z0-9_-]+$/.test(msg.cipher);
 }
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from './identity-profile.js';

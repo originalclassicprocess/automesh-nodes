@@ -4,6 +4,8 @@ import {createHash,webcrypto} from 'node:crypto';
 import {request as httpsRequest} from 'node:https';
 import {privateDirectory,writeAtomic} from './files.js';
 import {accountIdFromPublicKey} from '../../protocol/src/account-id.js';
+import { validIdentityBase64 } from '../../protocol/src/identity-profile.js';
+import { verifyIdentitySignature } from '../../protocol/src/identity-signature.js';
 
 export const NOTIFICATION_WAKE_PROTOCOL='automesh-notification-wake-v1';
 export const GROUP_NOTIFICATION_WAKE='automesh-group-node-ready-v1';
@@ -42,11 +44,10 @@ export class NotificationWakes{
     if(!this.providers.includes(provider)||!exact(input,['account','device','at','nonce','body','publicKey','signature'])||input.account!==sender||
       !token(input.device)||!token(input.nonce)||!Number.isSafeInteger(input.at)||Math.abs(input.at-this.now())>120000||
       !validBody||input.body.to!==to||input.body.kind!=='message'||!token(input.body.event)||
-      typeof input.publicKey!=='string'||input.publicKey.length!==87||typeof input.signature!=='string'||input.signature.length!==86)return false;
+      !validIdentityBase64(input.publicKey,input.signature,true))return false;
     try{const pub=Buffer.from(input.publicKey,'base64url');if(await accountIdFromPublicKey(pub,webcrypto.subtle)!==sender)return false;
-      const key=await webcrypto.subtle.importKey('raw',pub,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
       const data=new TextEncoder().encode(JSON.stringify(['automesh-notifications-v1',provider,group?'group-notify':'notify',input.account,input.device,input.at,input.nonce,input.body]));
-      return await webcrypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,Buffer.from(input.signature,'base64url'),data);
+      return await verifyIdentitySignature(new Uint8Array(pub),data,new Uint8Array(Buffer.from(input.signature,'base64url')),webcrypto.subtle);
     }catch{return false;}
   }
   serial(work){const result=this.chain.then(work);this.chain=result.catch(()=>{});return result;}

@@ -5,6 +5,7 @@ import { resolve, dirname, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodeAccountId, decodeAccountId, nodeProofBytes, courierBytes, NODE_PROTOCOL, MAILBOX_PROTOCOL, COURIER_PROTOCOL, ATTACHMENT_PROTOCOL, attachmentLimits } from '../packages/protocol/src/index.js';
 
+const declared = new Set(Object.keys(JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).dependencies));
 const root = fileURLToPath(new URL('../', import.meta.url));
 async function files(path) {
   const entries = await readdir(path, { withFileTypes: true });
@@ -19,7 +20,7 @@ test('all production imports remain inside the standalone project or declared ru
         const path = relative(root, resolve(dirname(file), specifier));
         assert.ok(!path.startsWith('..') && !isAbsolute(path), `${file}: escaped import ${specifier}`);
         await readFile(resolve(dirname(file), specifier));
-      } else assert.ok(specifier.startsWith('node:') || ['ws', 'qrcode'].includes(specifier), `${file}: undeclared dependency ${specifier}`);
+      } else assert.ok(specifier.startsWith('node:') || declared.has(specifier.startsWith('@') ? specifier.split('/').slice(0, 2).join('/') : specifier.split('/')[0]), `${file}: undeclared dependency ${specifier}`);
     }
     assert.doesNotMatch(source, /\$lib|from ['"]svelte|mnemonicToSeed|fromSeed\(|localStorage|indexedDB|document\.|window\./);
   }

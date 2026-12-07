@@ -1,3 +1,4 @@
+import { isKemPublicKeyHex } from "../../protocol/src/identity-profile.js";
 import { readFile, readdir, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, webcrypto } from 'node:crypto';
@@ -76,7 +77,7 @@ export class DeviceDirectory {
     if (body?.protocol !== DEVICE_DIRECTORY || body.owner !== owner || !isValidAccountId(body.device) || body.nodeId !== this.options.nodeId ||
       !Number.isSafeInteger(body.expiresAt) || (fresh && body.expiresAt <= this.options.now()) || body.expiresAt > this.options.now() + DEVICE_MAIL_TTL ||
       !Array.isArray(body.keys) || !body.keys.length || body.keys.length > 32 || new Set(body.keys.map(k => k.id)).size !== body.keys.length ||
-      body.keys.some(k => !id(k.id) || !/^04[a-f0-9]{128}$/.test(k.publicKey))) denied();
+      body.keys.some(k => !id(k.id) || !isKemPublicKeyHex(k.publicKey))) denied();
   }
   async handle(path, identity, body) {
     const now = this.options.now();
@@ -148,7 +149,7 @@ export class DeviceDirectory {
       const entry = this.active(b.toOwner, b.toDevice);
       if (b.protocol !== DEVICE_DIRECTORY || b.nodeId !== this.options.nodeId || b.from !== identity.address || !isValidAccountId(b.fromOwner) || !id(b.id) ||
         !id(b.keyId) || !uuid(b.eventId) || !Number.isSafeInteger(b.expiresAt) || b.expiresAt <= now || b.expiresAt > now + DEVICE_MAIL_TTL ||
-        typeof b.enc !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(b.enc) || typeof b.cipher !== 'string' || !/^[A-Za-z0-9_-]{1,48000}$/.test(b.cipher)) denied();
+        typeof b.enc !== 'string' || !/^[A-Za-z0-9_-]{1,2048}$/.test(b.enc) || typeof b.cipher !== 'string' || !/^[A-Za-z0-9_-]{1,48000}$/.test(b.cipher)) denied();
       const reservation = entry.keys.find(k => k.bundle.body.device === b.toDevice && k.bundle.body.expiresAt >= b.expiresAt &&
         k.used.some(r => r.sender === identity.address && r.senderOwner === b.fromOwner && r.allocation === b.id && r.keyId === b.keyId && r.eventId === b.eventId));
       if (!reservation || !this.options.allowed(b.toOwner, b.fromOwner)) denied();
@@ -165,7 +166,7 @@ export class DeviceDirectory {
       const receipt = await verifyDeviceTransport(body.receipt, 'receipt', identity.address, webcrypto.subtle), b = receipt.body;
       const record = box.records.get(b.id);
       if (!record || b.nodeId !== this.options.nodeId || b.device !== identity.address || b.digest !== record.digest || b.sender !== record.sender ||
-        JSON.stringify(receipt).length > 2048) denied();
+        JSON.stringify(receipt).length > 16384) denied();
       return box.acknowledge([b.id], { [b.id]: JSON.stringify(receipt) });
     }
     if (path === '/devices/receipts') {

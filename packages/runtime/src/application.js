@@ -1,3 +1,4 @@
+import { decodeNodeProofHeader } from '../../protocol/src/node-proof-header.js';
 import { createServer as createHttpsServer } from 'node:https';
 import { createServer as createHttpServer } from 'node:http';
 import { Server as NetServer, Socket as NetSocket } from 'node:net';
@@ -111,6 +112,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
   let pairCode = randomBytes(16).toString('hex'), pairExpires = now() + 10 * 60_000;
   const allowRequest = tokenBucket(30, 60, now);
   const allowBytes = tokenBucket(256 * 1024, 512 * 1024, now);
+  const allowStateBytes = tokenBucket(1024 * 1024, 4 * 1024 * 1024, now);
   const allowFileBytes = tokenBucket(2 * 1024 * 1024, 4 * 1024 * 1024, now);
   const hostAllowed = request => hosts.includes(request.headers.host);
   let closing = false;
@@ -179,12 +181,12 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
         json(response, 404, { error: 'not_found' }); return;
       }
       if (request.headers['content-type'] !== 'application/json') { json(response, 415, { error: 'json_required' }); return; }
-      const bytes = await readBody(request, request.url === '/outbox/file/part' ? allowFileBytes : allowBytes); const body = JSON.parse(bytes.toString('utf8'));
+      const bytes = await readBody(request, request.url === '/outbox/file/part' ? allowFileBytes : GROUP_STATE_PATHS.includes(request.url)||DEVICE_PATHS.includes(request.url) ? allowStateBytes : allowBytes, GROUP_STATE_PATHS.includes(request.url) ? 3*1024*1024 : DEVICE_PATHS.includes(request.url) ? 512*1024 : BODY_LIMIT); const body = JSON.parse(bytes.toString('utf8'));
       if (request.url === '/node/challenge') { json(response, 200, auth.issue(body)); return; }
       const proofHeader = request.headers['x-automesh-proof'];
-      if (typeof proofHeader !== 'string' || proofHeader.length > 2048) throw new Error('unauthorized');
+      if (typeof proofHeader !== 'string' || proofHeader.length > 16384) throw new Error('unauthorized');
       let proof;
-      try { proof = JSON.parse(Buffer.from(proofHeader, 'base64url').toString('utf8')); }
+      try { proof = decodeNodeProofHeader(proofHeader); }
       catch { throw new Error('unauthorized'); }
       const identity = await auth.verify(proof, request.method, request.url, bytes);
       const result = await serialize(async () => {
@@ -376,7 +378,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
       if (!transportAllowed(request)) { json(response, 403, { error: 'transport_denied' }); return; }
       return handlePublic(request, response);
     };
-    const server = tls ? createHttpsServer({ ...tls, maxHeaderSize: 4096 }, handler) : createHttpServer({ maxHeaderSize: 4096 }, handler);
+    const server = tls ? createHttpsServer({ ...tls, maxHeaderSize: 24576 }, handler) : createHttpServer({ maxHeaderSize: 24576 }, handler);
     server.maxConnections = 128; server.requestTimeout = 10_000; server.headersTimeout = 5000; server.keepAliveTimeout = 2000;
     const signaling = signalingEnabled ? createSignalingServer({ httpServer: server, path: '/signal', registry,
       allowedOrigins: origins, iceMode: localRouteScope === 'lan' ? 'lan' : undefined, maxConnections: 128 }) : null;

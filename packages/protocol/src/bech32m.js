@@ -1,10 +1,9 @@
-// MeshAutonomy account IDs: Bech32m("mesh", version byte || 20-byte fingerprint).
+// MeshAutonomy IDs: Bech32m("mesh", version || fingerprint): v1=20, v2=32 bytes.
 // The separator "1" in "mesh1" is not the version number.
 const alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
 const generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
 const checksumConstant = 0x2bc830a3;
 const hrp = 'mesh';
-const version = 1;
 
 /** @param {number[]} values */
 function polymod(values) {
@@ -55,12 +54,13 @@ function convertBits(values, from, to, pad) {
   return result;
 }
 
-/** @param {Uint8Array} fingerprint Exactly 20 bytes. */
-export function encodeAccountId(fingerprint) {
-  if (!(fingerprint instanceof Uint8Array) || fingerprint.length !== 20) {
+/** @param {Uint8Array} fingerprint 20 bytes for v1, 32 bytes for v2. @param {1 | 2} version */
+export function encodeAccountId(fingerprint, version = 1) {
+  const size = version === 1 ? 20 : version === 2 ? 32 : 0;
+  if (!size || !(fingerprint instanceof Uint8Array) || fingerprint.length !== size) {
     throw new Error('invalid_account_fingerprint');
   }
-  const payload = new Uint8Array(21);
+  const payload = new Uint8Array(1 + size);
   payload[0] = version;
   payload.set(fingerprint, 1);
   const data = convertBits(payload, 8, 5, true);
@@ -68,17 +68,23 @@ export function encodeAccountId(fingerprint) {
   return `${hrp}1${[...data, ...checksum(data)].map((digit) => alphabet[digit]).join('')}`;
 }
 
-/** @param {unknown} address @returns {Uint8Array | null} */
-export function decodeAccountId(address) {
-  if (typeof address !== 'string' || !address.startsWith(`${hrp}1`) || address.length !== 45) return null;
+/** @param {unknown} address @returns {{ version: 1 | 2; fingerprint: Uint8Array } | null} */
+export function decodeAccountAddress(address) {
+  if (typeof address !== 'string' || !address.startsWith(`${hrp}1`) || ![45, 64].includes(address.length)) return null;
   const characters = address.slice(hrp.length + 1);
   const digits = [...characters].map((character) => alphabet.indexOf(character));
   if (digits.some((digit) => digit < 0)) return null;
   if (polymod([...expandHrp(hrp), ...digits]) !== checksumConstant) return null;
   const bytes = convertBits(digits.slice(0, -6), 5, 8, false);
-  if (!bytes || bytes.length !== 21 || bytes[0] !== version) return null;
+  if (!bytes || !((bytes[0] === 1 && bytes.length === 21) || (bytes[0] === 2 && bytes.length === 33))) return null;
+  const version = /** @type {1 | 2} */ (bytes[0]);
   const fingerprint = new Uint8Array(bytes.slice(1));
-  return encodeAccountId(fingerprint) === address ? fingerprint : null;
+  return encodeAccountId(fingerprint, version) === address ? { version, fingerprint } : null;
+}
+
+/** Compatibility accessor: callers needing the profile must use decodeAccountAddress. @param {unknown} address */
+export function decodeAccountId(address) {
+  return decodeAccountAddress(address)?.fingerprint ?? null;
 }
 
 /** @param {unknown} address */

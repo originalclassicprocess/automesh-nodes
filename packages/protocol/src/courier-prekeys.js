@@ -1,3 +1,4 @@
+import { isIdentityPublicKeyHex, isIdentitySignatureHex, isKemPublicKeyHex } from "./identity-profile.js";
 import {isValidAccountId} from './bech32m.js';
 import {COURIER_TTL,courierId} from './courier-protocol.js';
 export const COURIER_PREKEY_PROTOCOL='automesh-courier-prekeys-v1';
@@ -21,9 +22,9 @@ export function validateKeyLifetime(acceptUntil,retainUntil,ttl=COURIER_TTL) {
 export function validatePrekey(value,owner,peer,now=Date.now(),allowRetained=false) {
   const b=value?.body;
   if(!b||b.protocol!==COURIER_PREKEY_PROTOCOL||b.from!==owner||b.to!==peer||!isValidAccountId(owner)||!isValidAccountId(peer)||owner===peer||
-    !/^[a-f0-9]{32}$/.test(b.id)||!/^04[a-f0-9]{128}$/.test(b.publicKey)||!Number.isSafeInteger(b.issuedAt)||
+    !/^[a-f0-9]{32}$/.test(b.id)||!isKemPublicKeyHex(b.publicKey)||!Number.isSafeInteger(b.issuedAt)||
     b.issuedAt<0||b.issuedAt>now+300000||b.acceptUntil!==b.issuedAt+COURIER_TTL||b.retainUntil<=now||(!allowRetained&&b.acceptUntil<=now)||
-    !/^04[a-f0-9]{128}$/.test(value.publicKey)||!/^[a-f0-9]{128}$/.test(value.signature)||
+    !isIdentityPublicKeyHex(value.publicKey)||!isIdentitySignatureHex(value.signature)||
     Object.keys(value).sort().join(',')!=='body,publicKey,signature'||
     Object.keys(b).sort().join(',')!=='acceptUntil,deliveryTtlMs,from,id,issuedAt,node,protocol,publicKey,retainUntil,to')throw Error('invalid_prekey');
   validateKeySource(b.node);validateKeyLifetime(b.acceptUntil,b.retainUntil,b.deliveryTtlMs);return value;
