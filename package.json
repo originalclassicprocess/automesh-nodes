@@ -19,7 +19,7 @@
     "ws": "8.23.1"
   },
   "devDependencies": {
-    "rolldown": "1.2.9"
+    "rolldown": "1.4.0"
   },
   "repository": {
     "type": "git",
