@@ -8,6 +8,9 @@ npm ci --ignore-scripts
 npm test
 ```
 
+On Windows also run `npm run test:windows-key-store` after the parallel test
+suite. This exercises the real DPAPI helper without resource contention from
+parallel PowerShell/archive checks; the production deadline is unchanged.
 On Linux also run `node scripts/check-server-unit.mjs`. Build the Windows
 installer on Windows with `npm run build:windows`, or the Linux package with
 `npm run build:linux`. Building a package does not install or start a node.

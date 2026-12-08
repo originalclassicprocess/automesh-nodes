@@ -6,7 +6,6 @@ import {join} from 'node:path';
 import {webcrypto,createHash} from 'node:crypto';
 import {identity as memberIdentity,job as memberJob} from './fixtures.mjs';
 import {courierBytes} from '../packages/protocol/src/courier-protocol.js';
-import {windowsSecretProtector} from '../adapters/windows/secrets.js';
 import {createNodeService} from '../packages/runtime/src/index.js';
 import {once} from 'node:events';
 import {nodeProofBytes} from '../packages/protocol/src/protocol.js';
@@ -70,18 +69,6 @@ test('a queued signed member job survives restart and finishes before an automat
     assert.equal((await next.box.receipts(sender.address,[job.body.id.replaceAll('-','')]))[0].receipt,JSON.stringify(receipt));
   }finally{await next.close();}
 },{legacy:true}));
-test('the full transition record fits and round-trips through real Windows DPAPI',{skip:process.platform!=='win32'},async()=>{
-  const dir=await mkdtemp(join(tmpdir(),'automesh-key-dpapi-')),protection=windowsSecretProtector();let courier;
-  try{
-    const pair=await webcrypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
-    const old={publicKey:Buffer.from(await webcrypto.subtle.exportKey('raw',pair.publicKey)).toString('hex'),privateKey:Buffer.from(await webcrypto.subtle.exportKey('pkcs8',pair.privateKey)).toString('base64')};
-    await writeFile(join(dir,'courier-key.json'),JSON.stringify(await sealSecret(old,COURIER_PURPOSE,protection)));
-    courier=await new Courier(dir,{nodeId,secretProtector:protection,maxBytes:64*1024*1024}).initialize();
-    const encrypted=JSON.parse(await readFile(join(dir,'courier-key.json'),'utf8'));
-    assert.ok(encrypted.ciphertext.length<=24000);
-    const restored=await openSecret(encrypted,COURIER_PURPOSE,protection);assert.equal(restored.version,2);assert.equal(restored.publicKey,courier.publicKey);
-  }finally{await courier?.close();await rm(dir,{recursive:true,force:true});}
-});
 test('a recipient with a pre-upgrade owner grant can pull a new V2-node job, but not another recipient or node',()=>fixture(async({dir,old,courier})=>{
   await courier.close();
   await writeFile(join(dir,'state.json'),JSON.stringify({version:1,nodeId,owner:null,members:[],senders:[]}));

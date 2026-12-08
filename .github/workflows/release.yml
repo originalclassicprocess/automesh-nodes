@@ -44,6 +44,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm audit --audit-level=moderate
       - run: npm test
+      - if: runner.os == 'Windows'
+        run: npm run test:windows-key-store
       - if: runner.os == 'Linux'
         run: node scripts/check-server-unit.mjs
       - if: matrix.edition == 'windows'

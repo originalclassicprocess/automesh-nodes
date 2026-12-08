@@ -9,6 +9,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "test:windows-key-store": "node --test test/windows-key-transition.integration.mjs",
     "build:windows": "node scripts/build-windows.mjs",
     "build:linux": "node scripts/build-linux.mjs",
     "server": "node adapters/server/main.js",
