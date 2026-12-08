@@ -41,7 +41,7 @@ export class DeviceDirectory {
   }
   authority(roster) {
     const a = roster.record.body.directory;
-    if (a.nodeId !== this.options.nodeId || a.publicKey !== this.options.publicKey) denied();
+    if (a.nodeId !== this.options.nodeId || (a.publicKey !== this.options.publicKey && a.publicKey !== this.options.previousPublicKey)) denied();
   }
   entry(owner, allowExpired = false) {
     if (this.failed || !this.options.isOwner(owner)) denied();
@@ -99,7 +99,7 @@ export class DeviceDirectory {
       // Only the physical root signer can recover expired PUBLIC control
       // metadata. Messaging authorization still rejects expired statements.
       const entry = this.entry(body.owner, identity.address === body.owner), roster = entry.roster;
-      return { roster, checkpoint: await this.options.sign('device-checkpoint-v2', { protocol: DEVICE_DIRECTORY, nodeId: this.options.nodeId,
+      return { roster,...(this.options.transition?.()?{identityTransition:this.options.transition()}:{}), checkpoint: await this.options.sign('device-checkpoint-v2', { protocol: DEVICE_DIRECTORY, nodeId: this.options.nodeId,
         owner: body.owner, sequence: roster.record.body.sequence, digest: await deviceObjectDigest(roster, webcrypto.subtle),
         nonce: body.nonce, issuedAt: now, expiresAt: now + 30000 }) };
     }

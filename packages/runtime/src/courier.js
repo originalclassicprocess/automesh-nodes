@@ -1,6 +1,8 @@
 import { isIdentityPublicKeyHex, isIdentitySignatureHex } from "../../protocol/src/identity-profile.js";
 import { verifyIdentitySignature } from '../../protocol/src/identity-signature.js';
 import { createPqNodeIdentity } from './pq-identity.js';
+import { recoverNodeKey, upgradeNodeKey,readKeyRecord } from './node-key-store.js';
+import { verifyNodeKeyTransition } from '../../protocol/src/node-key-transition.js';
 import {groupHasReceipt} from './group-direct-receipts.js';
 import { webcrypto, createHash } from 'node:crypto';
 import { readFile, lstat } from 'node:fs/promises';
@@ -31,9 +33,10 @@ export async function verifyCourierSignature(value, purpose, address) {
 }
 // Separate node key; never derived from a member's mnemonic or identity key.
 export class Courier {
-  constructor(directory, { maxBytes, maxMessages = 1000, maxFiles, maxFilesPerProfile, relay = '', testRelay = false, secretProtector, lanEnabled = false, localInternetEnabled = false, serialize, authorize = () => true } = {}) {
+  constructor(directory, { nodeId, maxBytes, maxMessages = 1000, maxFiles, maxFilesPerProfile, relay = '', testRelay = false, secretProtector, lanEnabled = false, localInternetEnabled = false, serialize, authorize = () => true } = {}) {
     if (!secretProtector || typeof secretProtector.protect !== 'function' || typeof secretProtector.unprotect !== 'function') throw new Error('node_secret_protection_unavailable');
     this.secretProtector = secretProtector;
+    this.nodeId = nodeId;
     this.directory = directory; this.maxBytes = maxBytes; this.maxMessages = maxMessages; this.fileOptions = { maxFiles, maxFilesPerProfile }; this.relay = relay ? courierRelayUrl(relay, testRelay) : '';
     this.active = true; this.lanEnabled = lanEnabled; this.localInternetEnabled = localInternetEnabled; this.routes = new Map();
     this.learnedRoutes = new Map();
@@ -60,13 +63,20 @@ export class Courier {
   }
   async initialize() {
     const path = join(this.directory, 'courier-key.json'); let saved;
-    try { const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink() || info.size > 16384) throw new Error('corrupt_courier_key');
+    try { const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink() || info.size > 65536) throw new Error('corrupt_courier_key');
       saved = JSON.parse(await readFile(path, 'utf8'));
       if (saved.protection) saved = await openSecret(saved, COURIER_PURPOSE, this.secretProtector);
     } catch (error) { if (error.code !== 'ENOENT') throw error;
       const seed = webcrypto.getRandomValues(new Uint8Array(32));
       try { this.pqIdentity = await createPqNodeIdentity(seed); saved = { version: 2, seed: Buffer.from(seed).toString('base64url'), publicKey: hex(this.pqIdentity.publicKey) }; }
       finally { seed.fill(0); }
+    }
+    if (this.nodeId) saved = await recoverNodeKey(this.directory,saved,this.secretProtector,this.nodeId);
+    if(this.nodeId&&saved.version===2&&!saved.transition){
+      const transition=await readKeyRecord(this.directory,'courier-key-transition.json');
+      const anchor=await readKeyRecord(this.directory,'courier-v2-anchor.json');
+      if(anchor?.previousPublicKey&&!transition)throw Error('node_key_rollback');
+      if(transition)saved={...saved,transition};
     }
     if (!isIdentityPublicKeyHex(saved.publicKey)) throw new Error('corrupt_courier_key');
     if (saved.version === 2) {
@@ -80,11 +90,15 @@ export class Courier {
       this.privateKey = await webcrypto.subtle.importKey('pkcs8', Buffer.from(saved.privateKey, 'base64'), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
     }
     this.publicKey = saved.publicKey;
+    if(saved.transition)this.previousAddress=(await verifyNodeKeyTransition(saved.transition,{nodeId:this.nodeId,newPublicKey:this.publicKey},webcrypto.subtle)).oldAddress;
+    this.savedIdentity=saved;this.identityTransition=saved.transition;
     this.address = await accountIdFromPublicKey(Buffer.from(saved.publicKey, 'hex'), webcrypto.subtle);
     const proof = await this.sign('key-check', {}); await verifyCourierSignature(proof, 'key-check', this.address);
-    const protectedKey = await sealSecret(saved, COURIER_PURPOSE, this.secretProtector);
+    const {transition:_publicTransition,...secretKey}=saved;
+    const protectedKey = await sealSecret(secretKey, COURIER_PURPOSE, this.secretProtector);
     await openSecret(protectedKey, COURIER_PURPOSE, this.secretProtector);
     await writeAtomic(this.directory, 'courier-key.json', protectedKey);
+    if(this.nodeId&&saved.version===2)await writeAtomic(this.directory,'courier-v2-anchor.json',{version:2,nodeId:this.nodeId,publicKey:this.publicKey,...saved.transition?{previousPublicKey:saved.transition.oldPublicKey}:{}});
     try {
       const routePath = join(this.directory,'courier-routes.json'), info = await lstat(routePath);
       if (!info.isFile() || info.isSymbolicLink() || info.size > 1024*1024) throw new Error('corrupt_courier_routes');
@@ -123,7 +137,25 @@ export class Courier {
       await this.verifyRoute(job);
       if (job.body.from !== record.sender || job.body.id.replaceAll('-', '') !== record.id || job.body.expiresAt !== record.expiresAt) throw new Error('corrupt_courier_queue');
     }
+    await this.upgradeIdentityIfIdle();
     return this;
+  }
+  async upgradeIdentityIfIdle() {
+    if(this.pqIdentity || !this.nodeId)return false;
+    // Never re-address signed member jobs or remove a payload to rotate a key.
+    // The seven-day queue/upload lifetimes bound this compatibility phase.
+    if([...this.box.records.values()].some(r=>r.status==='stored') || this.attachments.records.size ||
+       [...this.groups.records.values()].some(r=>['stored','uploading'].includes(r.status)))return false;
+    try {
+      const next=await upgradeNodeKey(this.directory,this.savedIdentity,this.secretProtector,this.nodeId,data=>this.signBytes(data));
+      this.pqIdentity=next.identity;this.savedIdentity=next.saved;this.privateKey=null;
+      this.publicKey=next.saved.publicKey;this.identityTransition=next.saved.transition;
+      this.previousAddress=await accountIdFromPublicKey(Buffer.from(next.saved.transition.oldPublicKey,'hex'),webcrypto.subtle);
+      this.address=await accountIdFromPublicKey(this.pqIdentity.publicKey,webcrypto.subtle);this.groups.address=this.address;
+      this.onIdentityChanged?.();
+      for(const route of this.routes.values()){route.ready=false;route.ws?.terminate();}
+      return true;
+    }catch(error){this.active=false;throw error;}
   }
   decode(record) { return JSON.parse(Buffer.from(record.ciphertext, 'base64url').toString('utf8')); }
   async verifyRoute(job) {
@@ -184,10 +216,14 @@ export class Courier {
   async sign(purpose, body) { return { body, publicKey: this.publicKey,
     signature: hex(await this.signBytes(courierBytes(purpose, body))) }; }
   async signBytes(data) { return this.pqIdentity ? this.pqIdentity.sign(data) : webcrypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, this.privateKey, data); }
+  requireExistingDuringUpgrade(job) {
+    if(this.nodeId&&!this.pqIdentity&&!this.box.records.has(job.body.id.replaceAll('-',''))&&!this.attachments.records.has(job.body.attachment?.id))throw Error('node_key_upgrade_pending');
+  }
   async put(sender, job) {
     if (!this.enabled || (job?.body?.lanOnly && !this.lanEnabled)) throw new Error('courier_disabled');
     validateCourierJob(job, this.address); if (job.body.from !== sender) throw new Error('invalid_courier_author');
     await verifyCourierSignature(job, 'job', sender);
+    this.requireExistingDuringUpgrade(job);
     await this.verifyRoute(job);
     if (job.body.route) await this.rememberRoute(sender,job.body.route);
     const existing = this.box.records.get(job.body.id.replaceAll('-', ''));
@@ -212,6 +248,7 @@ export class Courier {
     if (!this.enabled || (job?.body?.lanOnly && !this.lanEnabled)) throw new Error('courier_disabled');
     validateCourierJob(job, this.address); if (job.body.from !== sender || !job.body.attachment) throw new Error('invalid_courier_author');
     await verifyCourierSignature(job, 'job', sender);
+    this.requireExistingDuringUpgrade(job);
     const existing = this.box.records.get(job.body.id.replaceAll('-', ''));
     if (existing && existing.status !== 'stored') {
       if (existing.sender !== sender || existing.digest !== digest(Buffer.from(JSON.stringify(job)).toString('base64url'))) throw new Error('attachment_conflict');
@@ -294,6 +331,7 @@ export class Courier {
   async flush() {
     if (!this.active) return;
     await this.sweepQueue();
+    await this.upgradeIdentityIfIdle();
     const records = [...this.box.records.values()].filter(r => r.status === 'stored' && this.authorize(r.sender));
     const sharedJobs=[];
     for(const record of [...this.groups.records.values()].sort((a,b)=>groupQueueOrder(a.seal).localeCompare(groupQueueOrder(b.seal))))if(record.status==='stored'&&this.authorize(record.owner))
@@ -354,7 +392,7 @@ export class Courier {
     const previous=body.cursor&&this.groups.records.get(body.cursor);
     const afterOrder=body.cursor?(previous?groupQueueOrder(previous.seal):sharedOnly?'':'0:'+body.cursor):'';
     const after=records.findIndex(r=>r.order>afterOrder);
-    if(after<0)return {protocol:'automesh-inbox-v1',deliveries:[],cursor:''};
+    if(after<0)return {protocol:'automesh-inbox-v1',address:this.address,...(this.identityTransition?{identityTransition:this.identityTransition}:{}),deliveries:[],cursor:''};
     const deliveries = []; let bytes = 0, cursor = '';
     for (let i = after; i < records.length; i++) {
       const record = records[i], job = record.job;
@@ -363,7 +401,7 @@ export class Courier {
       if (deliveries.length && (deliveries.length >= 8 || bytes + cost > 384 * 1024)) { cursor = records[i - 1].id; break; }
       deliveries.push(delivery); bytes += cost;
     }
-    return { protocol: 'automesh-inbox-v1', deliveries, cursor };
+    return { protocol: 'automesh-inbox-v1',address:this.address,...(this.identityTransition?{identityTransition:this.identityTransition}:{}), deliveries, cursor };
   }
   async inboxParts(address, body, scope, sender) {
     const request = body?.request;
@@ -450,6 +488,7 @@ export class Courier {
     const shared=this.groups.stats(address);
     return { ...this.box.stats(), messages: records.filter(record => record.status === 'stored').length+shared.messages,
     bytes: records.reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record)), 0)+shared.bytes, address: this.address, relay: this.relay, status: this.status, enabled: this.enabled,
+    identityVersion:this.pqIdentity?2:1,identityUpgradePending:!this.pqIdentity,...(this.identityTransition?{identityTransition:this.identityTransition}:{}),
     groupQueueProtocol:GROUP_QUEUE_PROTOCOL,groupQueue:{...shared,ttlMs:7*86400000,receiptRetentionMs:7*86400000,deleteAfter:'all-received'},
     attachments: { files: files.length, bytes: files.reduce((sum, record) => sum + this.attachments.cost(record.job.body.attachment), 0),
       uploading: files.filter(r => !r.complete).length, maxFiles: address ? this.attachments.maxFilesPerProfile : this.attachments.maxFiles,
