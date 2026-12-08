@@ -1,3 +1,15 @@
+# 0.5.0 — Versioned post-quantum identities and client transport
+
+- Verify both P-256 and ML-DSA-65 signatures for v2 accounts in HTTP, WSS,
+  device policy, prekeys, shared delivery, receipts and notification wakes.
+- Create new node identities using the same hybrid signing profile. Retain
+  existing encrypted v1 node keys without silently changing pinned identities.
+- Decode compact fixed-size v2 request proofs below 8 KiB; retain bounded legacy
+  proofs. Enforce larger field budgets only where PQ proofs/state require them.
+- Support X-Wing prekey certificates and full group delivery acknowledgements;
+  quotas count actual serialized bytes and one shared encrypted group object.
+- See docs/POST_QUANTUM_V2.md for compatibility, test scope and limitations.
+
 # 0.4.25 — Durable group recovery and delivery reconciliation
 
 - Retain identity-signed group state and encrypted private checkpoints with

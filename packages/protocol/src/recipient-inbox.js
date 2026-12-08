@@ -1,3 +1,4 @@
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from "./identity-profile.js";
 import { isValidAccountId } from './bech32m.js';
 import { COURIER_TTL } from './courier-protocol.js';
 export const RECIPIENT_INBOX_PROTOCOL='automesh-recipient-inbox-v1';
@@ -16,6 +17,6 @@ export function validateRecipientGrant(grant,courier,nodeId,recipient,now=Date.n
     !isValidAccountId(b.from)||!isValidAccountId(b.to)||b.from===b.to||!isValidAccountId(b.courier)||!/^[a-f0-9]{32}$/.test(b.nodeId)||
     !Number.isSafeInteger(b.issuedAt)||b.issuedAt<0||!Number.isSafeInteger(b.expiresAt)||b.issuedAt>now+300000||b.expiresAt<=now||
     b.expiresAt<=b.issuedAt||b.expiresAt-b.issuedAt>2*COURIER_TTL||
-    !/^04[a-f0-9]{128}$/.test(grant.publicKey)||!/^[a-f0-9]{128}$/.test(grant.signature))throw Error('invalid_recipient_grant');
+    !isIdentityPublicKeyHex(grant.publicKey)||!isIdentitySignatureHex(grant.signature))throw Error('invalid_recipient_grant');
   return grant;
 }

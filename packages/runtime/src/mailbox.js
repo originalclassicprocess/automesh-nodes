@@ -31,7 +31,7 @@ export class DiskMailbox {
           !Number.isSafeInteger(record.createdAt) || !Number.isSafeInteger(record.expiresAt) ||
           record.expiresAt > this.now() + MAX_MAIL_TTL_MS || !/^[a-f0-9]{64}$/.test(record.digest) ||
           !['stored', 'acknowledged', ...(this.retainOutcomes ? ['canceled','expired'] : [])].includes(record.status) ||
-          (record.receipt !== undefined && (record.status !== 'acknowledged' || typeof record.receipt !== 'string' || record.receipt.length > 2048))) throw new Error('corrupt_mailbox');
+          (record.receipt !== undefined && (record.status !== 'acknowledged' || typeof record.receipt !== 'string' || record.receipt.length > 16384))) throw new Error('corrupt_mailbox');
       if (record.expiresAt > this.now() && record.status === 'stored') {
         normalizeEnvelope(record, this.now());
         if (digest(record.ciphertext) !== record.digest) throw new Error('corrupt_mailbox');
@@ -138,7 +138,7 @@ export class DiskMailbox {
     return this.serialized(async () => {
       if (!Array.isArray(ids) || ids.length > 50 || ids.some(id => !isMessageId(id))) throw new Error('invalid_ack');
       if (!receipts || typeof receipts !== 'object' || Array.isArray(receipts) || Object.keys(receipts).length > 50 ||
-          Object.entries(receipts).some(([id, value]) => !ids.includes(id) || typeof value !== 'string' || value.length > 2048)) throw new Error('invalid_ack');
+          Object.entries(receipts).some(([id, value]) => !ids.includes(id) || typeof value !== 'string' || value.length > 16384)) throw new Error('invalid_ack');
       await this.sweep();
       for (const id of new Set(ids)) {
         const record = this.records.get(id); if (!record || record.status !== 'stored') continue;

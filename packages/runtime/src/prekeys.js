@@ -71,8 +71,9 @@ export class CourierPrekeys {
     const record=this.records.get(this.name(owner,peer)),entries=record?.entries??[],available=entries.filter(e=>!e.reservation);
     const ownerCount=[...this.records.values()].filter(r=>r.owner===owner).reduce((n,r)=>n+r.entries.length,0);
     const reusableBytes=available.reduce((n,e)=>n+this.size(e),0);
+    const keyCost=owner.length===64?16384:2048;
     const capacity=Math.max(0,Math.min(PREKEY_TARGET,MAX_DIRECTORY_KEYS-entries.length+available.length,MAX_DIRECTORY_KEYS-ownerCount+available.length,
-      Math.floor((this.maxBytes-this.stats().bytes+reusableBytes-2048)/2048)));
+      Math.floor((this.maxBytes-this.stats().bytes+reusableBytes-keyCost)/keyCost)));
     return {protocol:COURIER_PREKEY_PROTOCOL,capacity,
       known:(record?.entries??[]).map(e=>e.key.body.id),
       available:available.map(e=>e.key.body.id)};

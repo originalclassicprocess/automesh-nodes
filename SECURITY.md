@@ -53,3 +53,11 @@ Before production-like deployment, verify administrator access, exact origins,
 TLS/proxy/firewall behavior, persistent disk, updates and restoration of an
 **encrypted** state backup on that actual host. Store code rollback and state
 backups separately; never publish either host credentials or state backups.
+
+## Cryptographic profile v2
+
+New identities use mandatory P-256 + ML-DSA-65 signatures; v2 clients use
+X-Wing HPKE for offline secrets. The node only verifies public metadata and
+never receives user private keys. Existing pinned node identities are not
+silently replaced. See [the v2 protocol](docs/POST_QUANTUM_V2.md).
+This remains an unaudited preview, including its composite signature format.

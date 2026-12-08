@@ -1,9 +1,10 @@
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from "./identity-profile.js";
 import { isValidAccountId } from './bech32m.js';
 import { validateAttachment } from './attachment-protocol.js';
 import { validateCourierRoute } from './courier-route.js';
 export const COURIER_PROTOCOL = 'automesh-courier-v1';
 // Two bounded base64 layers around a normal 64 KiB chat payload.
-export const COURIER_MAX_PACKET = 120 * 1024;
+export const COURIER_MAX_PACKET = 160 * 1024;
 export const COURIER_TTL = 7 * 86400000;
 /** @param {string} purpose @param {unknown} body */
 export const courierBytes = (purpose, body) => new TextEncoder().encode(JSON.stringify([COURIER_PROTOCOL, purpose, body]));
@@ -15,8 +16,8 @@ export function validateCourierJob(job, courier, now = Date.now()) {
   if (!b || b.protocol !== COURIER_PROTOCOL || b.courier !== courier || !isValidAccountId(b.from) || !isValidAccountId(b.to) ||
       b.from === b.to || (b.lanOnly !== undefined && typeof b.lanOnly !== 'boolean') || !courierId(b.id) || typeof b.packet !== 'string' || !/^[A-Za-z0-9_-]+$/.test(b.packet) ||
       b.packet.length > COURIER_MAX_PACKET || !Number.isSafeInteger(b.expiresAt) || b.expiresAt <= now || b.expiresAt > now + COURIER_TTL + (b.shared ? 300000 : 0) ||
-      typeof job.publicKey !== 'string' || !/^04[a-f0-9]{128}$/.test(job.publicKey) ||
-      typeof job.signature !== 'string' || !/^[a-f0-9]{128}$/.test(job.signature)) throw new Error('invalid_courier_job');
+      typeof job.publicKey !== 'string' || !isIdentityPublicKeyHex(job.publicKey) ||
+      typeof job.signature !== 'string' || !isIdentitySignatureHex(job.signature)) throw new Error('invalid_courier_job');
   if (b.attachment !== undefined) validateAttachment(b.attachment);
   if (b.route !== undefined) {
     validateCourierRoute(b.route, b.to, b.from, now);

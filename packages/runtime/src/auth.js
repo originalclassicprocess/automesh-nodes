@@ -1,3 +1,5 @@
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from "../../protocol/src/identity-profile.js";
+import { verifyIdentitySignature } from '../../protocol/src/identity-signature.js';
 import { randomBytes, createHash, timingSafeEqual, webcrypto } from 'node:crypto';
 import { accountIdFromPublicKey } from '../../protocol/src/account-id.js';
 import { isValidAccountId } from '../../protocol/src/bech32m.js';
@@ -28,13 +30,12 @@ export class NodeAuth {
     if (!item || item.expiresAt <= this.now() || item.address !== proof.address || item.method !== method || item.path !== path ||
         item.digest !== createHash('sha256').update(body).digest('hex') ||
         typeof proof.publicKey !== 'string' || typeof proof.signature !== 'string' ||
-        !/^04[a-f0-9]{128}$/.test(proof.publicKey) || !/^[a-f0-9]{128}$/.test(proof.signature)) throw new Error('unauthorized');
+        !isIdentityPublicKeyHex(proof.publicKey) || !isIdentitySignatureHex(proof.signature)) throw new Error('unauthorized');
     const publicBytes = new Uint8Array(Buffer.from(proof.publicKey, 'hex'));
     if (await accountIdFromPublicKey(publicBytes, webcrypto.subtle) !== proof.address) throw new Error('unauthorized');
     try {
-      const key = await webcrypto.subtle.importKey('raw', publicBytes, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-      if (!await webcrypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key,
-        Buffer.from(proof.signature, 'hex'), nodeProofBytes(this.nodeId, proof.address, proof.challenge, method, path, item.digest))) throw new Error('unauthorized');
+      if (!await verifyIdentitySignature(publicBytes, nodeProofBytes(this.nodeId, proof.address, proof.challenge, method, path, item.digest),
+        new Uint8Array(Buffer.from(proof.signature, 'hex')), webcrypto.subtle)) throw new Error('unauthorized');
     } catch { throw new Error('unauthorized'); }
     return { address: proof.address, publicKey: proof.publicKey };
   }

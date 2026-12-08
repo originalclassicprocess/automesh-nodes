@@ -1,6 +1,6 @@
 {
   "name": "@automesh/node-protocol",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "license": "MIT",
   "exports": {
@@ -8,5 +8,6 @@
     "./*": "./src/*.js"
   },
   "files": ["src"],
-  "sideEffects": false
+  "sideEffects": false,
+  "dependencies": { "@noble/post-quantum": "0.7.1" }
 }

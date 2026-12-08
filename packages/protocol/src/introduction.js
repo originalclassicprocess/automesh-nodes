@@ -1,6 +1,6 @@
 // Online-only bootstrap, not a general message/file relay or persistent inbox.
 export const INTRODUCTION_PROTOCOL = 'automesh-introduction-v1';
-export const INTRODUCTION_MAX_BYTES = 24 * 1024;
+export const INTRODUCTION_MAX_BYTES = 45 * 1024;
 /** @param {{protocol?:unknown,kind?:unknown,frame?:unknown} | null | undefined} message */
 export function validIntroductionFrame(message) {
   return message?.protocol === INTRODUCTION_PROTOCOL &&

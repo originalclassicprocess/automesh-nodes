@@ -1,3 +1,4 @@
+import { isIdentityPublicKeyHex } from "../../protocol/src/identity-profile.js";
 import { randomBytes } from 'node:crypto';
 import { readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -24,7 +25,7 @@ export async function createAdminPanel({ directory, protector, publicUrl, appUrl
     const info = await lstat(path);
     if (!info.isFile() || info.isSymbolicLink() || info.size > 24000) throw new Error('invalid_panel_admin');
     const saved = await openSecret(JSON.parse(await readFile(path, 'utf8')), PURPOSE, protector);
-    if (!exact(saved, ['owner']) || saved.owner !== null && (!exact(saved.owner, ['address', 'publicKey']) || !isValidAccountId(saved.owner.address) || !/^04[a-f0-9]{128}$/.test(saved.owner.publicKey))) throw new Error('invalid_panel_admin');
+    if (!exact(saved, ['owner']) || saved.owner !== null && (!exact(saved.owner, ['address', 'publicKey']) || !isValidAccountId(saved.owner.address) || !isIdentityPublicKeyHex(saved.owner.publicKey))) throw new Error('invalid_panel_admin');
     owner = saved.owner;
   } catch (error) { if (error.code !== 'ENOENT') throw error; if (mustExist) throw new Error('panel_admin_missing'); await save(null); }
   const assets = new Map([

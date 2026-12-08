@@ -150,7 +150,7 @@ export class DiskGroupQueue {
     const stored={...r,status:'stored'};await this.write(stored);return this.result(stored);
   }); }
   async verifyReceipt(r,peer,text) {
-    if(!groupQueueRecipients(r.seal).includes(peer) || typeof text!=='string' || text.length>2048) throw Error('group_queue_denied');
+    if(!groupQueueRecipients(r.seal).includes(peer) || typeof text!=='string' || text.length>16384) throw Error('group_queue_denied');
     const receipt=JSON.parse(text),b=receipt?.body;
     if(b?.protocol!==COURIER_PROTOCOL || b.from!==peer || b.to!==r.owner || b.id!==r.id || b.digest!==r.digest) throw Error('invalid_courier_receipt');
     await this.verify(receipt,'receipt',peer);return receipt;

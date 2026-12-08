@@ -1,4 +1,6 @@
-import { isValidAccountId } from './bech32m.js';
+import { isIdentityPublicKeyHex, isIdentitySignatureHex } from "./identity-profile.js";
+import { verifyIdentitySignature } from './identity-signature.js';
+import { decodeAccountAddress, isValidAccountId } from './bech32m.js';
 import { accountIdFromPublicKey } from './account-id.js';
 export const DEVICE_DIRECTORY = 'automesh-device-directory-v2';
 export const DIRECTORY_LIFETIME = 30 * 86400000;
@@ -36,7 +38,7 @@ export function deviceCanonical(value) {
     return '{' + output.join(',') + '}';
   }
   const result = visit(value, 0);
-  if (encoder.encode(result).length > 65536) throw new Error('invalid_device_object');
+  if (encoder.encode(result).length > 512 * 1024) throw new Error('invalid_device_object');
   return result;
 }
 /** @param {Uint8Array} bytes */
@@ -49,15 +51,14 @@ export async function deviceObjectDigest(object, subtle = crypto.subtle) {
 }
 /** @param {any} object @param {string} author @param {number} at @param {SubtleCrypto} subtle */
 async function verifyCore(object, author, at, subtle) {
-  if (!exact(object, ['record', 'publicKey', 'signature']) || !/^04[a-f0-9]{128}$/.test(object.publicKey) || !/^[a-f0-9]{128}$/.test(object.signature)) throw new Error('invalid_device_signature');
+  if (!exact(object, ['record', 'publicKey', 'signature']) || !isIdentityPublicKeyHex(object.publicKey) || !isIdentitySignatureHex(object.signature)) throw new Error('invalid_device_signature');
   const r = object.record;
   if (!exact(r, ['version', 'id', 'kind', 'author', 'createdAt', 'expiresAt', 'audience', 'body']) || r.version !== 1 || r.kind !== 'document' || r.author !== author ||
     !isValidAccountId(author) || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(r.id) || !Number.isSafeInteger(r.createdAt) || r.createdAt < 0 || r.createdAt > at ||
     !Number.isSafeInteger(r.expiresAt) || r.expiresAt <= at || !Array.isArray(r.audience) || r.audience.length > 1 || r.audience.some(/** @param {any} a */ a => !isValidAccountId(a))) throw new Error('invalid_device_roster');
   const raw = unhex(object.publicKey);
   if (await accountIdFromPublicKey(raw, subtle) !== author) throw new Error('invalid_device_signature');
-  const key = await subtle.importKey('raw', raw, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-  if (!await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, unhex(object.signature), encoder.encode('Automesh signed object v1\0' + deviceCanonical(r)))) throw new Error('invalid_device_signature');
+  if (!await verifyIdentitySignature(raw, encoder.encode('Automesh signed object v1\0' + deviceCanonical(r)), unhex(object.signature), subtle)) throw new Error('invalid_device_signature');
 }
 /** @param {any} value @param {string} owner @param {number} now @param {SubtleCrypto} subtle */
 export async function verifyDirectoryRoster(value, owner, now = Date.now(), subtle = crypto.subtle) {
@@ -66,7 +67,7 @@ export async function verifyDirectoryRoster(value, owner, now = Date.now(), subt
   if (r.audience.length || r.expiresAt - r.createdAt > DIRECTORY_LIFETIME || !exact(b, ['type', 'sequence', 'previous', 'epoch', 'primary', 'devices', 'directory']) ||
     b.type !== DEVICE_DIRECTORY || b.epoch !== 0 || typeof b.primary !== 'boolean' || !Number.isSafeInteger(b.sequence) || b.sequence < 1 ||
     (b.sequence === 1 ? b.previous !== null : !/^[a-f0-9]{64}$/.test(b.previous)) || !exact(authority, ['url', 'nodeId', 'publicKey']) ||
-    !/^[a-f0-9]{32}$/.test(authority.nodeId) || !/^04[a-f0-9]{128}$/.test(authority.publicKey) || !Array.isArray(b.devices) || b.devices.length > 16) throw new Error('invalid_device_roster');
+    !/^[a-f0-9]{32}$/.test(authority.nodeId) || !isIdentityPublicKeyHex(authority.publicKey) || !Array.isArray(b.devices) || b.devices.length > 16) throw new Error('invalid_device_roster');
   const url = new URL(authority.url);
   if (url.protocol !== 'https:' || url.origin !== authority.url || url.username || url.password || authority.url.length > 512) throw new Error('invalid_device_authority');
   const ids = new Set(), addresses = new Set(), requests = new Set();
@@ -77,8 +78,8 @@ export async function verifyDirectoryRoster(value, owner, now = Date.now(), subt
     await verifyCore(cert, owner, issued, subtle); const c = cert.record, grant = c.body;
     if (!exact(grant, ['type', 'device', 'devicePublicKey', 'requestId', 'requestHash', 'label', 'epoch', 'permission', 'canDelegate']) ||
       grant.type !== 'automesh-device-certificate-prototype-v1' || c.expiresAt - issued > DIRECTORY_LIFETIME ||
-      !isValidAccountId(grant.device) || grant.device === owner || c.audience.length !== 1 || c.audience[0] !== grant.device ||
-      !/^04[a-f0-9]{128}$/.test(grant.devicePublicKey) || await accountIdFromPublicKey(unhex(grant.devicePublicKey), subtle) !== grant.device ||
+      !isValidAccountId(grant.device) || decodeAccountAddress(grant.device)?.version !== decodeAccountAddress(owner)?.version || grant.device === owner || c.audience.length !== 1 || c.audience[0] !== grant.device ||
+      !isIdentityPublicKeyHex(grant.devicePublicKey) || await accountIdFromPublicKey(unhex(grant.devicePublicKey), subtle) !== grant.device ||
       !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(grant.requestId) || !/^[a-f0-9]{64}$/.test(grant.requestHash) || grant.epoch !== 0 ||
       grant.permission !== 'messages' || grant.canDelegate !== false || typeof grant.label !== 'string' || !grant.label || grant.label.length > 64 || /[\u0000-\u001f\u007f]/.test(grant.label) ||
       (member.revokedAt !== null && (!Number.isSafeInteger(member.revokedAt) || member.revokedAt < issued || member.revokedAt > r.createdAt)) ||
@@ -98,10 +99,9 @@ export const deviceSigningBytes = (purpose, body) => encoder.encode(deviceCanoni
 /** @param {any} signed @param {string} purpose @param {string} address @param {SubtleCrypto} subtle */
 export async function verifyDeviceTransport(signed, purpose, address, subtle = crypto.subtle) {
   const snapshot = JSON.parse(deviceCanonical(signed));
-  if (!exact(snapshot, ['body', 'publicKey', 'signature']) || !/^04[a-f0-9]{128}$/.test(snapshot.publicKey) || !/^[a-f0-9]{128}$/.test(snapshot.signature)) throw new Error('invalid_device_signature');
+  if (!exact(snapshot, ['body', 'publicKey', 'signature']) || !isIdentityPublicKeyHex(snapshot.publicKey) || !isIdentitySignatureHex(snapshot.signature)) throw new Error('invalid_device_signature');
   const raw = unhex(snapshot.publicKey);
   if (await accountIdFromPublicKey(raw, subtle) !== address) throw new Error('invalid_device_signature');
-  const key = await subtle.importKey('raw', raw, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-  if (!await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, unhex(snapshot.signature), deviceSigningBytes(purpose, snapshot.body))) throw new Error('invalid_device_signature');
+  if (!await verifyIdentitySignature(raw, deviceSigningBytes(purpose, snapshot.body), unhex(snapshot.signature), subtle)) throw new Error('invalid_device_signature');
   return snapshot;
 }
