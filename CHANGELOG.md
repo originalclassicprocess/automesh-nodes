@@ -1,3 +1,12 @@
+# 0.5.1 — Existing node identities upgrade to V2
+
+- Signed one-way continuity, compact protected keys, encrypted recovery/backup,
+  durable anti-rollback anchor and automatic upgrade after courier queue drain.
+- Preserve existing owner policies and scoped, expiring recipient grants.
+- Show signing-key version in Windows and server management panels.
+- Requires Automesh 0.6.1 for continuity verification and client pin adoption.
+  See docs/RELEASE_0_5_1.md for queue and rollback behavior.
+
 # 0.5.0 — Versioned post-quantum identities and client transport
 
 - Verify both P-256 and ML-DSA-65 signatures for v2 accounts in HTTP, WSS,

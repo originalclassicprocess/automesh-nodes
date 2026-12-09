@@ -23,5 +23,8 @@ jobs:
       - run: npm audit --audit-level=moderate
       - run: npm test
         timeout-minutes: 2
+      - if: runner.os == 'Windows'
+        run: npm run test:windows-key-store
+        timeout-minutes: 2
       - if: runner.os == 'Linux'
         run: node scripts/check-server-unit.mjs

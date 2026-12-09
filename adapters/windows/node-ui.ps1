@@ -568,6 +568,8 @@ $taskTimer.Add_Tick({
         $taskStatus.Text = 'Работает · конвертов: ' + $taskCurrent.messages + ' · занято: ' + [Math]::Ceiling($taskCurrent.bytes / 1024) + ' КБ из ' + [Math]::Floor($taskCurrent.maxBytes / 1024 / 1024) + ' МБ'
         $taskOutSummary.Text = 'Исходящие · LAN: ' + (Task-CourierStatus $taskCurrent.courier.routes.lan) + ' · Интернет: ' + (Task-CourierStatus $taskCurrent.courier.routes.internet) + ' · конвертов: ' + $taskCurrent.courier.messages + ' · файлов: ' + $taskCurrent.courier.attachments.files + ' · резерв файлов: ' + [Math]::Ceiling($taskCurrent.courier.attachments.bytes / 1024 / 1024) + ' МБ'
         $taskCourierAddress.Text = $taskCurrent.courier.address
+        if ($taskCurrent.courier.identityVersion -eq 2) { $taskOutSummary.Text += [Environment]::NewLine + 'Ключ ноды: V2 · P-256 + ML-DSA-65' }
+        elseif ($taskCurrent.courier.identityUpgradePending) { $taskOutSummary.Text += [Environment]::NewLine + 'Ключ ноды: V1 · обновление после завершения прежней очереди' }
         $taskInSummary.Text = 'Входящие LAN: ' + ($taskCurrent.members | Measure-Object -Property messages -Sum).Sum + ' конвертов. Интернет-приём пока недоступен.'
         $taskLanSummary.Text = 'LAN-сигналинг: ' + $(if ($taskCurrent.signaling.enabled) { 'включён' } else { 'выключен' }) + ' · подключено: ' + $taskCurrent.signaling.clients
         $taskMembers.Text = 'Привязанные адреса: ' + @($taskCurrent.members).Count + ' из ' + $taskCurrent.memberLimit

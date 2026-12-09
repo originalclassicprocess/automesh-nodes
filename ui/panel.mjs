@@ -1,5 +1,7 @@
 const el = id => document.getElementById(id);
 const ru = {
+  'Node key: V2 · hybrid post-quantum signatures':'Ключ ноды: V2 · гибридные постквантовые подписи',
+  'Node key: V1 · upgrade waits for the previous queue to finish':'Ключ ноды: V1 · обновление после завершения прежней очереди',
   'My node':'Моя нода', 'Sign out':'Выйти', 'Manage through Automesh':'Управление через Automesh',
   'Your password and seed stay in the app. Only approve the sign-in here.':'Пароль и seed остаются в приложении. Здесь нужно только подтвердить вход.',
   'Sign in through Automesh':'Войти через Automesh', 'Open approval in Automesh':'Открыть подтверждение в Automesh',
@@ -70,6 +72,8 @@ function renderStatus(value) {
   el('login').hidden = true; el('dashboard').hidden = false; el('logout').hidden = false;
   el('signal').value = value.signalingUrl;
   el('connection').textContent = value.signaling.enabled ? t('Signaling enabled · clients: {n}', { n: value.signaling.clients }) : t('Signaling disabled');
+  const protection=document.createElement('span');protection.style='display:block;margin-top:.5em';
+  protection.textContent=t(value.courier?.identityVersion===2?'Node key: V2 · hybrid post-quantum signatures':'Node key: V1 · upgrade waits for the previous queue to finish');el('connection').append(protection);
   el('queue').textContent = t('{n} envelopes · {used} / {max}', { n: value.messages, used: mb(value.bytes), max: mb(value.maxBytes) });
   const files = value.courier?.attachments;
   if (files && Number.isInteger(files.maxFiles)) {

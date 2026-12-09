@@ -30,8 +30,10 @@ import { GROUP_QUEUE_PROTOCOL } from '../../protocol/src/group-queue.js';
 import {DiskGroupState,GROUP_STATE_PROTOCOL,GROUP_STATE_PATHS} from './group-state.js';
 
 const BODY_LIMIT = 192 * 1024;
+// Transient migration pause: existing uploads/receipts remain available.
 const queueCodes = new Set(['invalid_group_state','group_state_conflict','invalid_group_batch','invalid_group_seal','group_queue_conflict','invalid_recipient_grant','invalid_envelope', 'invalid_ack', 'message_conflict', 'mailbox_full', 'courier_disabled', 'invalid_courier_job', 'invalid_courier_route', 'invalid_courier_author', 'invalid_courier_signature', 'invalid_attachment', 'invalid_attachment_part', 'attachment_conflict', 'attachment_incomplete', 'attachment_denied', 'attachment_digest_mismatch']);
 const deniedCodes = new Set(['group_state_denied','group_queue_denied','unauthorized', 'not_owner', 'not_member', 'sender_not_allowed', 'invalid_pair_code', 'already_paired', 'member_removal_pending']);
+queueCodes.add('node_key_upgrade_pending');
 // Hosting may decorate HTTP Server.address / Socket.remoteAddress with proxy
 // metadata. Local management must use the underlying net listener/peer instead.
 const listenerAddress = server => NetServer.prototype.address.call(server);
@@ -63,7 +65,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
   };
   const mailbox = await new DiskMailbox(join(directory, 'mailbox'), { maxBytes, maxMessages, now }).initialize();
   const mailboxes = await new Mailboxes(directory, mailbox, state, { maxBytes, maxMessages, now }).initialize();
-  const courier = await new Courier(directory, { maxBytes, maxMessages, maxFiles, maxFilesPerProfile, relay: courierRelay, testRelay, secretProtector, lanEnabled: signalingEnabled && localRouteScope === 'lan', localInternetEnabled: signalingEnabled && localRouteScope === 'internet',
+  const courier = await new Courier(directory, { nodeId:state.value.nodeId,maxBytes, maxMessages, maxFiles, maxFilesPerProfile, relay: courierRelay, testRelay, secretProtector, lanEnabled: signalingEnabled && localRouteScope === 'lan', localInternetEnabled: signalingEnabled && localRouteScope === 'internet',
     serialize, authorize: address => !state.failed && state.value.members.some(member => member.address === address) }).initialize();
   let groupState;
   try{groupState=await new DiskGroupState(join(directory,'group-state'),{verify:verifyCourierSignature,
@@ -80,6 +82,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
   const prekeys=await new CourierPrekeys(join(directory,'courier-prekeys'),{nodeId:state.value.nodeId,now,
     maxBytes:Math.min(8*1024*1024,Math.floor(maxBytes/8)),isMember:address=>!state.failed&&state.value.members.some(m=>m.address===address)}).initialize();
   const devices = await new DeviceDirectory(directory, { maxBytes, maxMessages, now, nodeId: state.value.nodeId, publicKey: courier.publicKey,
+    previousPublicKey:courier.identityTransition?.oldPublicKey,transition:()=>courier.identityTransition,
     isOwner: owner => state.value.members.some(m => m.address === owner),
     allowed: (recipient, sender) => recipient === sender || state.value.members.some(m => m.address === recipient && m.senders.includes(sender)),
     grant: async (owner, sender, revoke) => state.change(next => {
@@ -92,6 +95,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
       if (next.owner?.address === owner) next.senders = [...member.senders];
     }),
     sign: (purpose, body) => courier.sign(purpose, body), availableBytes: () => maxBytes - totalStats().bytes }).initialize();
+  courier.onIdentityChanged=()=>{devices.options.publicKey=courier.publicKey;devices.options.previousPublicKey=courier.identityTransition?.oldPublicKey;};
   const finishRemoval = async address => {
     await groupState.removeOwner(address);
     await prekeys.removeOwner(address);
@@ -170,7 +174,8 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
         json(response, 200, { protocol: NODE_PROTOCOL, nodeId: state.value.nodeId, role: localRouteScope === 'internet' ? 'server' : 'home',
           capabilities: [...(signalingEnabled ? ['signaling', 'opaque-mailbox', 'device-directory-v2'] : ['opaque-mailbox', 'device-directory-v2']), ...(notificationWakes?['notification-wake-v1']:[])], mailboxProtocol: MAILBOX_PROTOCOL,
           ...(notificationWakes?{notificationRelay:{protocol:NOTIFICATION_WAKE_PROTOCOL,providers:notificationWakes.providers}}:{}),
-          deviceDirectory: { protocol: DEVICE_DIRECTORY, publicKey: courier.publicKey },
+          deviceDirectory: { protocol: DEVICE_DIRECTORY, publicKey: courier.publicKey },identityVersion:courier.pqIdentity?2:1,identityUpgradePending:!courier.pqIdentity,
+          ...(courier.identityTransition?{identityTransition:courier.identityTransition}:{}),
           paired: Boolean(state.value.owner), chatOfflineDelivery: true, multiMailbox: true, ...(panel ? { adminPanel: true } : {}),
           courierProtocol: 'automesh-courier-v1', courierAddress: courier.address, courierEnabled: courier.enabled, signalingEnabled,
           courierLanEnabled: courier.lanEnabled, courierInternetEnabled: courier.localInternetEnabled || Boolean(courierRelay), deliveryScopes: true, groupQueueProtocol:GROUP_QUEUE_PROTOCOL, fileQueue: attachmentLimits() }); return;
@@ -225,7 +230,8 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
           return courier.groups.acknowledge(identity.address,body.id,body.receipt);
         }
         if(RECIPIENT_INBOX_PATHS.includes(request.url)){
-          const grant=validateRecipientGrant(body.grant,courier.address,state.value.nodeId,identity.address);
+          const previous=body.grant?.body?.courier===courier.previousAddress&&body.grant?.body?.issuedAt<=courier.identityTransition?.createdAt+300000;
+          const grant=validateRecipientGrant(body.grant,previous?courier.previousAddress:courier.address,state.value.nodeId,identity.address);
           if(!courier.authorize(grant.body.from))throw Error('sender_not_allowed');
           await verifyCourierSignature(grant,'recipient-inbox',grant.body.from);
           if(request.url==='/receive/list')return courier.inbox(identity.address,{cursor:body.cursor},localRouteScope,grant.body.from);
