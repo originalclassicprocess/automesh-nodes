@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Test-TaskPayload([string]$Path) {
-    $taskAllowed = @('node.exe','node.cjs','launch.vbs','launcher.ps1','node-ui.ps1','setup.ps1','secret-store.ps1','firewall.ps1','uninstall.vbs','uninstall.ps1','LICENSE-Node.txt','LICENSE-ws.txt','LICENSE-qrcode.txt','LICENSE-pngjs.txt','LICENSE-dijkstrajs.txt','LICENSE-Automesh.txt','THIRD-PARTY-NOTICES.txt','node-build.json')
+    $taskAllowed = @('node.exe','node.cjs','automesh-node.ico','launch.vbs','launcher.ps1','node-ui.ps1','setup.ps1','secret-store.ps1','firewall.ps1','uninstall.vbs','uninstall.ps1','LICENSE-Node.txt','LICENSE-ws.txt','LICENSE-qrcode.txt','LICENSE-pngjs.txt','LICENSE-dijkstrajs.txt','LICENSE-Automesh.txt','THIRD-PARTY-NOTICES.txt','node-build.json')
     $taskZip = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
         if ($taskZip.Entries.Count -ne $taskAllowed.Count) { throw 'Incomplete installer' }
@@ -50,7 +50,7 @@ try {
     if ((Get-Item -LiteralPath $taskInstallRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected installation directory' }
     $taskArchive = [IO.Compression.ZipFile]::OpenRead((Join-Path $PSScriptRoot 'payload.zip'))
     try {
-        $taskAllowed = @('node.exe','node.cjs','launch.vbs','launcher.ps1','node-ui.ps1','setup.ps1','secret-store.ps1','firewall.ps1','uninstall.vbs','uninstall.ps1','LICENSE-Node.txt','LICENSE-ws.txt','LICENSE-qrcode.txt','LICENSE-pngjs.txt','LICENSE-dijkstrajs.txt','LICENSE-Automesh.txt','THIRD-PARTY-NOTICES.txt','node-build.json')
+        $taskAllowed = @('node.exe','node.cjs','automesh-node.ico','launch.vbs','launcher.ps1','node-ui.ps1','setup.ps1','secret-store.ps1','firewall.ps1','uninstall.vbs','uninstall.ps1','LICENSE-Node.txt','LICENSE-ws.txt','LICENSE-qrcode.txt','LICENSE-pngjs.txt','LICENSE-dijkstrajs.txt','LICENSE-Automesh.txt','THIRD-PARTY-NOTICES.txt','node-build.json')
         foreach ($taskEntry in $taskArchive.Entries) { if ($taskEntry.FullName -notin $taskAllowed) { throw 'Unexpected installer entry' } }
         # Validate ALL existing targets before writing any program file.
         foreach ($taskEntry in $taskArchive.Entries) {
@@ -67,11 +67,13 @@ try {
     $taskShortcut.TargetPath = Join-Path $env:WINDIR 'System32\wscript.exe'
     $taskShortcut.Arguments = '"' + (Join-Path $taskInstallRoot 'launch.vbs') + '"'
     $taskShortcut.WorkingDirectory = $taskInstallRoot
+    $taskShortcut.IconLocation = (Join-Path $taskInstallRoot 'automesh-node.ico') + ',0'
     $taskShortcut.Save()
     $taskUninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AutomeshNode'
     New-Item -Path $taskUninstall -Force | Out-Null
     Set-ItemProperty -Path $taskUninstall -Name 'DisplayName' -Value 'Automesh Node (preview)'
     Set-ItemProperty -Path $taskUninstall -Name 'InstallLocation' -Value $taskInstallRoot
+    Set-ItemProperty -Path $taskUninstall -Name 'DisplayIcon' -Value (Join-Path $taskInstallRoot 'automesh-node.ico')
     Set-ItemProperty -Path $taskUninstall -Name 'UninstallString' -Value ('"' + (Join-Path $env:WINDIR 'System32\wscript.exe') + '" "' + (Join-Path $taskInstallRoot 'uninstall.vbs') + '"')
     Set-ItemProperty -Path $taskUninstall -Name 'NoModify' -Value 1
     Set-ItemProperty -Path $taskUninstall -Name 'NoRepair' -Value 1

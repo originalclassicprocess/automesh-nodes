@@ -44,17 +44,19 @@ function Task-InspectFirewall($Config, [string]$ProgramRoot) {
         return 'missing'
     } catch { return 'unknown' }
 }
-function Task-ReadinessFacts {
+function Task-ReadinessFacts([string]$Mode = 'both') {
     $taskCa = Task-InspectCa $script:taskConfig
-    $taskPrivate = @(Task-NetworkAddresses | ForEach-Object IPAddress)
+    # Local-only setup needs neither firewall inventory nor adapter CIM scans.
+    $taskPrivate = @(if ($Mode -eq 'both') { Task-NetworkAddresses | ForEach-Object IPAddress })
     $taskBindings = if ($null -ne $script:taskConfig.lanAddresses) { @($script:taskConfig.lanAddresses) } else { @($script:taskConfig.lanAddress) }
     $taskHasPrivate = @($taskBindings | Where-Object { $taskPrivate -contains $_ }).Count -gt 0
-    $taskResult = @{ stamp = (Task-ConfigStamp $script:taskConfig); certificate = ($taskCa.valid -and $script:taskConfig.pfxFile -and (Test-Path -LiteralPath $script:taskConfig.pfxFile)); trusted = $taskCa.trusted; fingerprint = $taskCa.fingerprint;
-        privateNetwork = $taskHasPrivate; firewall = (Task-InspectFirewall $script:taskConfig $script:taskProgramRoot); localHttps = $false; lanHttps = $false }
+    $taskResult = @{ mode=$Mode; stamp = (Task-ConfigStamp $script:taskConfig); certificate = ($taskCa.valid -and $script:taskConfig.pfxFile -and (Test-Path -LiteralPath $script:taskConfig.pfxFile)); trusted = $taskCa.trusted; fingerprint = $taskCa.fingerprint;
+        privateNetwork = $taskHasPrivate; firewall = $(if ($Mode -eq 'both') { Task-InspectFirewall $script:taskConfig $script:taskProgramRoot } else { 'not_checked' }); localHttps = $false; lanHttps = $false }
     # Read-only checks trust the exact node CA, never bypass TLS validation.
     $taskInfo = New-Object Diagnostics.ProcessStartInfo
     $taskInfo.FileName = Join-Path $script:taskProgramRoot 'node.exe'
-    $taskInfo.Arguments = '"' + (Join-Path $script:taskProgramRoot 'node.cjs') + '" --check-lan "' + $script:taskConfigFile + '"'
+    $taskCheckFlag=if ($Mode -eq 'pc') { '--check-local' } else { '--check-lan' }
+    $taskInfo.Arguments = '"' + (Join-Path $script:taskProgramRoot 'node.cjs') + '" ' + $taskCheckFlag + ' "' + $script:taskConfigFile + '"'
     $taskInfo.UseShellExecute = $false; $taskInfo.CreateNoWindow = $true; $taskInfo.RedirectStandardOutput = $true; $taskInfo.RedirectStandardError = $true
     $taskCheck = [Diagnostics.Process]::Start($taskInfo)
     try {
@@ -101,12 +103,13 @@ function Task-BuildSetup {
     $script:taskSetupIndicators.AutoSize=$true; $script:taskSetupIndicators.Width=680; $taskSetupOverview.Controls.Add($script:taskSetupIndicators)
     Task-Action $taskSetupOverview 'Подключить телефон / помощник запуска' { Task-ShowSetup } | Out-Null
     $script:taskSetupOverlay = New-Object Windows.Forms.Panel
-    $script:taskSetupOverlay.Dock='Fill'; $script:taskSetupOverlay.BackColor=[Drawing.Color]::White
+    $script:taskSetupOverlay.Dock='Fill'; $script:taskSetupOverlay.BackColor=[Drawing.Color]::FromArgb(244,243,239)
     $taskForm.Controls.Add($script:taskSetupOverlay)
     $script:taskSetupContent = New-Object Windows.Forms.FlowLayoutPanel
     $script:taskSetupContent.Dock='Fill'; $script:taskSetupContent.Padding=New-Object Windows.Forms.Padding(28)
     $script:taskSetupContent.FlowDirection='TopDown'; $script:taskSetupContent.WrapContents=$false; $script:taskSetupContent.AutoScroll=$true
     $script:taskSetupOverlay.Controls.Add($script:taskSetupContent)
+    Task-BrandHeader $script:taskSetupContent
     $script:taskSetupHeading = Task-Text $script:taskSetupContent 'Добро пожаловать в Automesh Node'
     $script:taskSetupHeading.Font=New-Object Drawing.Font('Segoe UI',20,[Drawing.FontStyle]::Bold)
     $script:taskSetupIntro = Task-Text $script:taskSetupContent 'Проверяем ноду на этом ПК…'
@@ -119,10 +122,17 @@ function Task-BuildSetup {
         $taskButton.AutoSize=$false; $taskButton.Size=New-Object Drawing.Size(300,115)
         $taskButton.Font=New-Object Drawing.Font('Segoe UI',18,[Drawing.FontStyle]::Bold)
         $taskButton.Margin=New-Object Windows.Forms.Padding(0,16,16,16)
-        $taskButton.FlatStyle='Flat'; $taskButton.FlatAppearance.BorderColor=[Drawing.Color]::LightSteelBlue
-        $taskButton.BackColor=[Drawing.Color]::AliceBlue
+        $taskButton.FlatStyle='Flat'; $taskButton.FlatAppearance.BorderColor=[Drawing.Color]::FromArgb(154,184,175)
+        $taskButton.BackColor=[Drawing.Color]::FromArgb(225,238,232)
     }
     $script:taskSetupSkipPhone = Task-Action $script:taskSetupContent 'Без телефона — открыть ноду' { Task-FinishSetup }
+    $script:taskSetupActivity = New-Object Windows.Forms.ProgressBar
+    $script:taskSetupActivity.Style='Marquee'; $script:taskSetupActivity.MarqueeAnimationSpeed=40
+    $script:taskSetupActivity.Width=620; $script:taskSetupActivity.Height=8
+    $script:taskSetupActivity.Margin=New-Object Windows.Forms.Padding(0,14,0,6)
+    $script:taskSetupContent.Controls.Add($script:taskSetupActivity)
+    $script:taskSetupActivityText = Task-Text $script:taskSetupContent ''
+    $script:taskSetupActivityText.ForeColor=[Drawing.Color]::FromArgb(81,104,101)
     $script:taskSetupProgress = Task-Text $script:taskSetupContent ''
     $script:taskSetupMap = New-Object Windows.Forms.FlowLayoutPanel
     $script:taskSetupMap.AutoSize=$true; $script:taskSetupMap.Width=670; $script:taskSetupContent.Controls.Add($script:taskSetupMap)
@@ -145,13 +155,18 @@ function Task-BuildSetup {
     $script:taskSetupHint.MaximumSize=New-Object Drawing.Size(650,0); $script:taskSetupHint.ForeColor=[Drawing.Color]::DimGray
     $script:taskSetupContent.Add_SizeChanged({
         $taskWidth=[Math]::Max(280,$script:taskSetupContent.ClientSize.Width-72)
-        $script:taskSetupMap.Width=$taskWidth; $script:taskSetupWelcome.Width=$taskWidth
-        foreach ($taskLabel in @($script:taskSetupHeading,$script:taskSetupIntro,$script:taskSetupBody,$script:taskSetupHint)) { $taskLabel.MaximumSize=New-Object Drawing.Size($taskWidth,0) }
+        $script:taskSetupMap.Width=$taskWidth; $script:taskSetupWelcome.Width=$taskWidth; $script:taskSetupActivity.Width=$taskWidth
+        $script:taskSetupWelcome.MaximumSize=New-Object Drawing.Size($taskWidth,0)
+        foreach ($taskLabel in @($script:taskSetupHeading,$script:taskSetupIntro,$script:taskSetupBody,$script:taskSetupHint,$script:taskSetupActivityText)) { $taskLabel.MaximumSize=New-Object Drawing.Size($taskWidth,0) }
     })
     Task-RenderSetup
 }
 function Task-SetupRunning { return [bool]($script:taskSetupLastRuntime -and ((Get-Date)-$script:taskSetupLastRuntime).TotalSeconds -lt 8) }
 function Task-RecordRuntime($Current) {
+    if (!(Task-SetupRunning)) { $script:taskSetupServiceReadyAt=Get-Date; $script:taskSetupCheckedAt=[DateTime]::MinValue }
+    if ($script:taskSetupError -eq 'startup_timeout' -and !$script:taskStopping -and !$script:taskRestartPending -and !$script:taskShutdownTarget) {
+        $script:taskSetupError=''; $script:taskNetworkWarning=''; $script:taskDesiredRunning=$true
+    }
     if ($script:taskSetupPicture.Image -and $Current.pairCode -and $Current.pairCode -cne $script:taskSetupQrCode) {
         # A backend restart or an explicit new invitation invalidates the old QR.
         $script:taskSetupPicture.Image.Dispose(); $script:taskSetupPicture.Image=$null; $script:taskSetupViewKey=''
@@ -180,13 +195,27 @@ function Task-ChooseSetup([string]$Mode) {
     if (!(Task-PcReady)) { if ($script:taskConfig) { Task-Start } else { Task-SaveAndStart } }
     Task-RenderSetup
 }
+# Opening an already verified service is navigation, not a network mutation.
+# Routine observation/preparation must not disable access to its dashboard.
+function Task-CanOpenNode { return [bool]((Task-PcReady) -and !$script:taskPendingConfig) }
+function Task-PersistSetupCompletion {
+    if (!$script:taskSetupCompletionPending -or $script:taskNetworkProcess -or $script:taskPendingConfig -or $script:taskFirewallProcess -or $script:taskStopping -or $script:taskRestartPending) { return }
+    if ($script:taskSetupSaveRetryAt -and (Get-Date) -lt $script:taskSetupSaveRetryAt) { return }
+    try {
+        # Merge into the newest configuration after a preparation worker exits.
+        # Never overwrite renewed addresses/certificates from a stale UI copy.
+        $taskNext=Task-ReadConfig
+        $taskNext.setupMode=$script:taskSetupMode; $taskNext.setupCompleted=1
+        Task-WriteConfig $taskNext
+        $script:taskSetupCompletionPending=$false; $script:taskSetupSaveRetryAt=$null
+    } catch { $script:taskSetupSaveRetryAt=(Get-Date).AddSeconds(30) }
+}
 function Task-FinishSetup {
-    if (!(Task-PcReady) -or $script:taskNetworkProcess -or $script:taskPendingConfig) { return }
+    if (!(Task-CanOpenNode)) { return }
     if ($script:taskSetupPhase -eq 'steps' -and !$script:taskSetupPcPaired -and !($script:taskSetupMemberCount -gt 0)) { return }
-    $taskNext=@{}; foreach ($taskKey in $script:taskConfig.Keys) { $taskNext[$taskKey]=$script:taskConfig[$taskKey] }
-    $taskNext.setupMode=$script:taskSetupMode; $taskNext.setupCompleted=1
-    Task-WriteConfig $taskNext
     $script:taskSetupPhase='overview'; $script:taskSetupPrompt=$false; $script:taskSetupDismissed=$true
+    $script:taskSetupCompletionPending=$true
+    Task-PersistSetupCompletion
     Task-RenderSetup
 }
 function Task-SetupPairImage([string]$Kind = 'pair') {
@@ -263,11 +292,22 @@ function Task-SetupAction {
 function Task-RenderSetup {
     if (!$script:taskSetupOverlay) { return }
     $taskRunning=Task-SetupRunning
+    $taskActivity=if ($script:taskNetworkProcess -and !$taskRunning) { 'Готовим домашнюю сеть и сертификат…' }
+        elseif ($script:taskDesiredRunning -and !$taskRunning) { 'Запускаем службу и открываем защищённые ключи Windows…' }
+        elseif ($taskRunning -and !$script:taskSetupFacts.localHttps) { 'Служба отвечает. Проверяем HTTPS-подключение…' }
+        elseif ($script:taskSetupPhase -eq 'boot') { 'Проверяем сохранённые настройки…' } else { '' }
+    $script:taskSetupActivity.Visible=[bool]$taskActivity
+    $script:taskSetupActivityText.Visible=[bool]$taskActivity
+    $script:taskSetupActivityText.Text=$taskActivity
+    if ($taskActivity -and $script:taskBackendStartedAt -and !$taskRunning) {
+        $script:taskSetupActivityText.Text+=' · '+[Math]::Max(0,[Math]::Floor(((Get-Date)-$script:taskBackendStartedAt).TotalSeconds))+' с'
+    }
+    $taskCanOpen=Task-CanOpenNode
     $taskBusy=[bool]($script:taskNetworkProcess -or $script:taskPendingConfig)
     $taskPlan=@(Task-SetupPlan $script:taskSetupFacts $script:taskSetupMode ([bool]$script:taskConfig) $taskRunning $taskBusy ([bool]$script:taskDesiredRunning) ([bool]$script:taskNetworkWarning))
     $taskRemaining=@($taskPlan | Where-Object state -ne 'done')
     $taskStates=($taskPlan | ForEach-Object { $_.id+':'+$_.state }) -join ','
-    $taskKey=@($script:taskSetupPhase,$script:taskSetupMode,$taskStates,$script:taskSetupError,$script:taskSetupCertificateExported,$script:taskSetupPcInviteCopied,[bool]$script:taskSetupPicture.Image,[bool]$script:taskSetupProcess,[bool]$script:taskFirewallProcess) -join '|'
+    $taskKey=@($script:taskSetupPhase,$script:taskSetupMode,$taskStates,$script:taskSetupError,$script:taskSetupCertificateExported,$script:taskSetupPcInviteCopied,[bool]$script:taskSetupPicture.Image,[bool]$script:taskSetupProcess,[bool]$script:taskFirewallProcess,[bool]$script:taskNetworkProcess,[bool]$script:taskPendingConfig,$taskCanOpen) -join '|'
     if ($taskKey -eq $script:taskSetupViewKey) { return }; $script:taskSetupViewKey=$taskKey
     $script:taskSetupSummary.Text=if (Task-PcReady) { 'Нода на ПК готова.' } else { 'Завершите запуск через приветственное окно.' }
     foreach ($taskParent in @($script:taskSetupMap,$script:taskSetupIndicators)) {
@@ -286,7 +326,7 @@ function Task-RenderSetup {
     $script:taskSetupPcButton.Visible=$taskPhase -eq 'welcome'
     $script:taskSetupSkipPhone.Visible=$taskPhase -eq 'phone-choice' -or ($taskPhase -eq 'steps' -and $script:taskSetupMode -eq 'both' -and (Task-PcReady) -and ($script:taskSetupPcPaired -or $script:taskSetupMemberCount -gt 0))
     $script:taskSetupSkipPhone.Text=if ($taskPhase -eq 'steps') { 'Телефон подключу позже' } else { 'Без телефона — открыть ноду' }
-    $script:taskSetupSkipPhone.Enabled=(Task-PcReady) -and !$script:taskNetworkProcess -and !$script:taskPendingConfig
+    $script:taskSetupSkipPhone.Enabled=$taskCanOpen
     $script:taskSetupBothButton.Text=if ($taskPhase -eq 'phone-choice') { 'Подключить телефон' } else { 'ПК + телефон' }
     $taskShowingSteps=$taskPhase -eq 'steps'
     foreach ($taskControl in @($script:taskSetupProgress,$script:taskSetupMap,$script:taskSetupTitle,$script:taskSetupBody,$script:taskSetupAction,$script:taskSetupHint)) { $taskControl.Visible=$taskShowingSteps }
@@ -298,8 +338,9 @@ function Task-RenderSetup {
     $script:taskSetupActive=$taskRemaining | Select-Object -First 1
     $script:taskSetupAction.Enabled=!$script:taskNetworkProcess -and !$script:taskFirewallProcess -and !$script:taskSetupProcess -and !$script:taskPendingConfig
     $script:taskSetupHint.Text=''
+    $script:taskSetupAction.BackColor=[Drawing.Color]::FromArgb(250,250,247); $script:taskSetupAction.ForeColor=[Drawing.Color]::FromArgb(25,62,59)
     if (!$script:taskSetupActive) {
-        $script:taskSetupTitle.Text='Готово'; $script:taskSetupBody.Text='Нода работает. Можно открыть обзор.'; $script:taskSetupAction.Text='Открыть ноду'; return
+        $script:taskSetupTitle.Text='Готово'; $script:taskSetupBody.Text='Нода работает. Можно открыть обзор.'; $script:taskSetupAction.Text='Открыть ноду'; $script:taskSetupAction.Enabled=$taskCanOpen; $script:taskSetupAction.BackColor=[Drawing.Color]::FromArgb(25,62,59); $script:taskSetupAction.ForeColor=[Drawing.Color]::White; return
     }
     $taskStep=$script:taskSetupActive
     $script:taskSetupTitle.Text=$taskStep.name; $script:taskSetupBody.Text=$taskStep.text
@@ -339,9 +380,15 @@ function Task-SetupTick {
         try {
             if ($script:taskSetupProcess.ExitCode -ne 0) { throw 'readiness_failed' }
             $taskFacts=$script:taskSetupProcess.StandardOutput.ReadToEnd() | ConvertFrom-Json
-            if ($taskFacts.stamp -eq (Task-ConfigStamp $script:taskConfig)) { $script:taskSetupFacts=$taskFacts; $taskAccepted=$true; if ($script:taskSetupError -eq 'readiness_failed') { $script:taskSetupError='' } }
+            if ($taskFacts.stamp -eq (Task-ConfigStamp $script:taskConfig) -and $taskFacts.mode -eq $script:taskSetupMode) { $script:taskSetupFacts=$taskFacts; $taskAccepted=$true; if ($script:taskSetupError -eq 'readiness_failed') { $script:taskSetupError='' } }
         } catch { $script:taskSetupFacts=@{ stamp=(Task-ConfigStamp $script:taskConfig); checkError=$true }; $script:taskSetupError='readiness_failed'; $taskAccepted=$true }
-        finally { $script:taskSetupProcess.Dispose(); $script:taskSetupProcess=$null; $script:taskSetupCheckedAt=if ($taskAccepted) { Get-Date } else { [DateTime]::MinValue } }
+        finally {
+            $script:taskSetupProcess.Dispose(); $script:taskSetupProcess=$null
+            # A probe begun before the service became ready may legitimately
+            # report no HTTPS. Refresh immediately once, not after 15 seconds.
+            $taskBeforeReady=$script:taskSetupServiceReadyAt -and $script:taskSetupStartedAt -lt $script:taskSetupServiceReadyAt -and !$script:taskSetupFacts.localHttps -and (Task-SetupRunning)
+            $script:taskSetupCheckedAt=if ($taskAccepted -and !$taskBeforeReady) { Get-Date } else { [DateTime]::MinValue }
+        }
     }
     if ($script:taskSetupFacts -and $script:taskSetupFacts.stamp -ne (Task-ConfigStamp $script:taskConfig)) { Task-InvalidateSetup }
     # Read-only observations do not depend on the backend having started.
@@ -350,7 +397,7 @@ function Task-SetupTick {
         (!$script:taskSetupCheckedAt -or ((Get-Date)-$script:taskSetupCheckedAt).TotalSeconds -gt $taskInterval)) {
         $taskInfo=New-Object Diagnostics.ProcessStartInfo
         $taskInfo.FileName=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $taskInfo.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+(Join-Path $script:taskProgramRoot 'launcher.ps1')+'" -CheckReadiness -WorkerConfig "'+$script:taskConfigFile+'"'
+        $taskInfo.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+(Join-Path $script:taskProgramRoot 'launcher.ps1')+'" -CheckReadiness -ReadinessMode '+$script:taskSetupMode+' -WorkerConfig "'+$script:taskConfigFile+'"'
         $taskInfo.UseShellExecute=$false; $taskInfo.CreateNoWindow=$true; $taskInfo.RedirectStandardOutput=$true; $taskInfo.RedirectStandardError=$true
         $script:taskSetupProcess=[Diagnostics.Process]::Start($taskInfo); $script:taskSetupStartedAt=Get-Date
     }
@@ -367,5 +414,6 @@ function Task-SetupTick {
             $script:taskSetupPicture.Image.Dispose(); $script:taskSetupPicture.Image=$null; $script:taskSetupViewKey=''
         } else { $script:taskSetupQrTime.Text='QR действителен ещё '+[TimeSpan]::FromSeconds($taskSeconds).ToString('mm\:ss') }
     }
+    Task-PersistSetupCompletion
     Task-RenderSetup
 }

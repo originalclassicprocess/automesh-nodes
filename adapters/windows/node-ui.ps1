@@ -5,7 +5,13 @@ $taskForm.Text = 'Automesh Node — домашняя нода'
 $taskForm.ClientSize = New-Object Drawing.Size(780, 740)
 $taskForm.MinimumSize = New-Object Drawing.Size(720, 620)
 $taskForm.StartPosition = 'CenterScreen'
+$taskBrandIconPath=Join-Path $script:taskProgramRoot 'automesh-node.ico'
+$script:taskBrandIcon=if (Test-Path -LiteralPath $taskBrandIconPath) { New-Object Drawing.Icon($taskBrandIconPath,48,48) } else { $null }
+if ($script:taskBrandIcon) { $taskForm.Icon=$script:taskBrandIcon }
+
 $taskForm.Font = New-Object Drawing.Font('Segoe UI', 10)
+$taskForm.BackColor=[Drawing.Color]::FromArgb(244,243,239)
+$taskForm.ForeColor=[Drawing.Color]::FromArgb(25,62,59)
 $taskForm.AutoScaleMode = 'Dpi'
 $taskTabs = New-Object Windows.Forms.TabControl
 $taskTabs.Dock = 'Fill'; $taskForm.Controls.Add($taskTabs)
@@ -13,6 +19,19 @@ $taskFooter = New-Object Windows.Forms.FlowLayoutPanel
 $taskFooter.Dock = 'Bottom'; $taskFooter.Height = 62
 $taskFooter.Padding = New-Object Windows.Forms.Padding(10)
 $taskForm.Controls.Add($taskFooter)
+function Task-BrandHeader($Parent) {
+    $taskHeader=New-Object Windows.Forms.FlowLayoutPanel
+    $taskHeader.AutoSize=$true; $taskHeader.WrapContents=$false
+    $taskHeader.Margin=New-Object Windows.Forms.Padding(0,0,0,10)
+    if ($script:taskBrandIcon) {
+        $taskLogo=New-Object Windows.Forms.PictureBox; $taskLogo.Size=New-Object Drawing.Size(44,44)
+        $taskLogo.Image=$script:taskBrandIcon.ToBitmap(); $taskLogo.SizeMode='Zoom'
+        $taskLogo.Margin=New-Object Windows.Forms.Padding(0,0,12,0); $taskHeader.Controls.Add($taskLogo)
+    }
+    $taskBrand=Task-Text $taskHeader 'Automesh Node'
+    $taskBrand.Font=New-Object Drawing.Font('Segoe UI',15,[Drawing.FontStyle]::Bold)
+    $Parent.Controls.Add($taskHeader)
+}
 function Task-Tab([string]$Name) {
     $taskPage = New-Object Windows.Forms.TabPage
     $taskPage.Text = $Name
@@ -44,7 +63,13 @@ function Task-Check($Parent, [string]$Text, [bool]$Checked) {
 function Task-Action($Parent, [string]$Text, [scriptblock]$Action) {
     $taskButton = New-Object Windows.Forms.Button
     $taskButton.Text = $Text; $taskButton.AutoSize = $true
-    $taskButton.Padding = New-Object Windows.Forms.Padding(8, 3, 8, 3)
+    $taskButton.Padding = New-Object Windows.Forms.Padding(10, 5, 10, 5)
+    $taskButton.MinimumSize=New-Object Drawing.Size(125,36)
+    $taskButton.Margin=New-Object Windows.Forms.Padding(0,5,10,5)
+    $taskButton.FlatStyle='Flat'; $taskButton.UseVisualStyleBackColor=$false
+    $taskButton.FlatAppearance.BorderColor=[Drawing.Color]::FromArgb(183,199,193)
+    $taskButton.BackColor=[Drawing.Color]::FromArgb(250,250,247)
+    $taskButton.ForeColor=[Drawing.Color]::FromArgb(25,62,59)
     $taskButton.Add_Click($Action); $Parent.Controls.Add($taskButton); return $taskButton
 }
 function Task-Number($Parent, [int]$Minimum, [int]$Maximum, [int]$Value) {
@@ -65,6 +90,7 @@ $taskDashboard = Task-Tab 'Обзор'
 $taskOutgoing = Task-Tab 'Доставка'
 $taskIncoming = Task-Tab 'Подключить устройства'
 $taskLan = Task-Tab 'Сеть и доступ'
+Task-BrandHeader $taskDashboard
 $taskStatus = Task-Text $taskDashboard 'Нажмите «Запустить». Домашние сети определятся автоматически.'
 $taskStatus.Font = New-Object Drawing.Font('Segoe UI', 14, [Drawing.FontStyle]::Bold)
 $taskLocalEndpoint = Task-Input $taskDashboard 'https://localhost:3003/' $true
@@ -365,7 +391,7 @@ $taskStartButton = Task-Action $taskFooter 'Запустить' { if ($script:ta
 $taskStopButton = Task-Action $taskFooter 'Остановить' { Task-Stop }
 Task-Action $taskLan 'Сохранить параметры и перезапустить' { Task-SaveAndStart } | Out-Null
 $taskTray = New-Object Windows.Forms.NotifyIcon
-$taskTray.Icon = [Drawing.SystemIcons]::Application; $taskTray.Text = 'Automesh Node'; $taskTray.Visible = $true
+$taskTray.Icon = if ($script:taskBrandIcon) { $script:taskBrandIcon } else { [Drawing.SystemIcons]::Application }; $taskTray.Text = 'Automesh Node'; $taskTray.Visible = $true
 $taskMenu = New-Object Windows.Forms.ContextMenuStrip
 [void]$taskMenu.Items.Add('Настройки', $null, { $taskForm.Show(); $taskForm.WindowState = 'Normal'; $taskForm.Activate() })
 [void]$taskMenu.Items.Add('Запустить', $null, { Task-Start })
@@ -623,5 +649,5 @@ finally {
     # Do not terminate the elevated firewall helper if the settings window closes.
     if ($script:taskFirewallProcess) { $script:taskFirewallProcess.Dispose() }
     if ($script:taskCheckProcess) { if (!$script:taskCheckProcess.HasExited) { $script:taskCheckProcess.Kill() }; $script:taskCheckProcess.Dispose() }
-    $taskTimer.Stop(); $taskTimer.Dispose(); $taskTray.Visible = $false; $taskTray.Dispose(); $taskForm.Dispose()
+    $taskTimer.Stop(); $taskTimer.Dispose(); $taskTray.Visible = $false; $taskTray.Dispose(); $taskForm.Dispose(); if ($script:taskBrandIcon) { $script:taskBrandIcon.Dispose() }
 }
