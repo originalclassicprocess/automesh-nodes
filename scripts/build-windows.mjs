@@ -29,6 +29,7 @@ if (createHash('sha256').update(runtimeBytes).digest('hex') !== runtime.windowsX
 const runtimeVersion = spawnSync(runtimePath, ['--version'], { encoding: 'utf8', windowsHide: true });
 if (runtimeVersion.status !== 0 || runtimeVersion.stdout.trim() !== `v${runtime.version}`) throw new Error('Wrong Node runtime');
 await copyFile(runtimePath, join(payload, 'node.exe'));
+await copyFile(join(root, 'assets/brand/automesh-node.ico'), join(payload, 'automesh-node.ico'));
 // This plain-JS backend does not depend on Svelte's generated tsconfig.
 // A clean CI checkout deliberately has no .svelte-kit directory yet.
 const bundle = await rolldown({ input: join(root, 'adapters/windows/main.js'), platform: 'node', tsconfig: false,
@@ -51,7 +52,7 @@ catch {
   await writeFile(join(payload, 'LICENSE-Node.txt'), await license.text());
 }
 const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
-const programNames = ['node.exe', 'node.cjs', 'launch.vbs', 'launcher.ps1', 'node-ui.ps1', 'setup.ps1', 'secret-store.ps1', 'firewall.ps1', 'uninstall.vbs', 'uninstall.ps1', 'LICENSE-Node.txt', 'LICENSE-ws.txt', 'LICENSE-qrcode.txt', 'LICENSE-pngjs.txt', 'LICENSE-dijkstrajs.txt', 'LICENSE-Automesh.txt', 'THIRD-PARTY-NOTICES.txt'];
+const programNames = ['node.exe', 'node.cjs', 'automesh-node.ico', 'launch.vbs', 'launcher.ps1', 'node-ui.ps1', 'setup.ps1', 'secret-store.ps1', 'firewall.ps1', 'uninstall.vbs', 'uninstall.ps1', 'LICENSE-Node.txt', 'LICENSE-ws.txt', 'LICENSE-qrcode.txt', 'LICENSE-pngjs.txt', 'LICENSE-dijkstrajs.txt', 'LICENSE-Automesh.txt', 'THIRD-PARTY-NOTICES.txt'];
 const files = Object.fromEntries(await Promise.all(programNames.map(async name => {
   const bytes = await readFile(join(payload, name));
   return [name, { bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }];

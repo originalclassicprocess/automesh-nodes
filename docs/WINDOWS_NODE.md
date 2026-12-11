@@ -1,6 +1,6 @@
 # Windows home node · preview
 
-Windows release 0.4.16. Install over an existing node to retain queues, identity
+Windows home-node package 0.5.2. Install over an existing node to retain queues, identity
 and certificate trust. The packaged app origin is `https://automesh.online`;
 other origins require explicit approval. See [startup/recovery](WINDOWS_HOME_RECOVERY.md).
 
@@ -26,3 +26,8 @@ its queued messages/files are removed, but client accounts/chat history are not.
 Current limitations: Windows GUI is still being localized, no Authenticode
 publisher signature, no automatic public incoming endpoint/NAT/TURN or background
 phone node. An encrypted envelope stored on the node is not yet delivered/read.
+
+The setup wizard distinguishes local PC readiness from phone/LAN checks. A background
+check does not disable **Open node** after local readiness is verified. V2 node-info
+responses are accepted with bounded size/time limits. The approved D icon is used
+for the window, tray and shortcut; it does not change the stored node identity.

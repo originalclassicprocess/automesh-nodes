@@ -3,13 +3,13 @@ import { readNodeConfig, windowsSecretProtector } from './secrets.js';
 import { checkLan } from './lan-check.js';
 import { deploymentDefaults, publicSignalingUrl } from '../../packages/deployment/src/defaults.js';
 
-const diagnostic = process.argv[2] === '--check-lan';
+const diagnostic = ['--check-lan', '--check-local'].includes(process.argv[2]);
 const configFile = process.argv[diagnostic ? 3 : 2];
 if (process.argv[2] === '--deployment-defaults') {
   process.stdout.write(JSON.stringify({ ...deploymentDefaults, signalingUrl: publicSignalingUrl(deploymentDefaults.appOrigin) }));
 } else if (!configFile) { process.stderr.write('Automesh Node requires a configuration file. Use the Windows launcher.\n'); process.exitCode = 1; }
 else if (diagnostic) {
-  void readNodeConfig(configFile, windowsSecretProtector()).then(config => checkLan(config, configFile))
+  void readNodeConfig(configFile, windowsSecretProtector()).then(config => checkLan(config, configFile, { localOnly: process.argv[2] === '--check-local' }))
     .then(result => process.stdout.write(JSON.stringify(result)))
     .catch(() => { process.stdout.write(JSON.stringify({ error: 'protected_config_unavailable' })); process.exitCode = 1; });
 } else void runNode(configFile).catch((error) => {

@@ -1,5 +1,8 @@
-param([switch]$Background, [switch]$PrepareNetwork, [switch]$CheckReadiness, [switch]$ResetCertificate, [string]$WorkerConfig)
+param([switch]$Background, [switch]$PrepareNetwork, [switch]$CheckReadiness, [switch]$ResetCertificate, [string]$WorkerConfig, [ValidateSet('pc','both')][string]$ReadinessMode = 'both')
 $ErrorActionPreference = 'Stop'
+# Hidden workers may inherit PSModulePath from PowerShell 7. Load this engine's
+# security provider explicitly so a valid Cert: identity is not reported missing.
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot 'secret-store.ps1')
@@ -128,7 +131,7 @@ function Task-StartBackend {
     $taskBuildItem = Get-Item -LiteralPath $taskBuildPath
     if ($taskBuildItem.Length -gt 32768 -or ($taskBuildItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid installed manifest' }
     $taskBuild = Get-Content -LiteralPath $taskBuildPath -Raw | ConvertFrom-Json
-    $taskRequired = @('node.exe','node.cjs','launch.vbs','launcher.ps1','node-ui.ps1','setup.ps1','secret-store.ps1','firewall.ps1','uninstall.vbs','uninstall.ps1','LICENSE-Node.txt','LICENSE-ws.txt','LICENSE-qrcode.txt','LICENSE-pngjs.txt','LICENSE-dijkstrajs.txt','LICENSE-Automesh.txt','THIRD-PARTY-NOTICES.txt')
+    $taskRequired = @('node.exe','node.cjs','automesh-node.ico','launch.vbs','launcher.ps1','node-ui.ps1','setup.ps1','secret-store.ps1','firewall.ps1','uninstall.vbs','uninstall.ps1','LICENSE-Node.txt','LICENSE-ws.txt','LICENSE-qrcode.txt','LICENSE-pngjs.txt','LICENSE-dijkstrajs.txt','LICENSE-Automesh.txt','THIRD-PARTY-NOTICES.txt')
     if (@($taskBuild.files.PSObject.Properties).Count -ne $taskRequired.Count) { throw 'Incomplete installed manifest' }
     foreach ($taskName in $taskRequired) {
         $taskProgram = Join-Path $script:taskProgramRoot $taskName; $taskItem = Get-Item -LiteralPath $taskProgram; $taskExpected = $taskBuild.files.$taskName
@@ -270,7 +273,7 @@ function Task-Autostart([bool]$Enabled) {
 }
 . (Join-Path $script:taskProgramRoot 'setup.ps1')
 if ($CheckReadiness) {
-    try { $script:taskConfig = Task-ReadConfig; Task-ReadinessFacts | ConvertTo-Json -Compress; exit 0 }
+    try { $script:taskConfig = Task-ReadConfig; Task-ReadinessFacts $ReadinessMode | ConvertTo-Json -Compress; exit 0 }
     catch { Write-Output '{"error":"readiness_failed"}'; exit 1 }
 }
 if ($PrepareNetwork) {
