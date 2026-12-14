@@ -34,11 +34,17 @@ export function createSignalingServer({
   registry = createSignalingRegistry(),
   iceMode,
   maxConnections = 256,
+  maxPendingConnections = 32,
+  maxPendingPerSource = 8,
+  registrationTimeoutMs = 10_000,
   messageRate = 20,
   messageBurst = 512,
   maxBufferedBytes = 256 * 1024,
 } = {}) {
   if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 ||
+      !Number.isSafeInteger(maxPendingConnections) || maxPendingConnections < 1 ||
+      !Number.isSafeInteger(maxPendingPerSource) || maxPendingPerSource < 1 ||
+      !Number.isSafeInteger(registrationTimeoutMs) || registrationTimeoutMs < 100 || registrationTimeoutMs > CHALLENGE_TTL_MS ||
       !Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < MAX_SIGNALING_BYTES ||
       !(messageRate > 0 && messageBurst > 0)) throw new Error('invalid_signaling_limits');
   const originSet = new Set(allowedOrigins);
@@ -49,7 +55,23 @@ export function createSignalingServer({
     perMessageDeflate: false,
     // Browser WebSockets include Origin. Non-browser clients still need the
     // signed registration proof; Origin is only a drive-by browser safeguard.
-    verifyClient: ({ origin }) => registry.sockets.size < maxConnections && (!origin || originSet.has(origin)),
+    verifyClient: ({ origin, req }) => {
+      if (origin && !originSet.has(origin)) return false;
+      if (registry.peers.size >= maxConnections) return false;
+      // The raw socket is authoritative. Never trust a client-supplied
+      // Forwarded/X-Forwarded-For value for source admission.
+      const source = req.socket.remoteAddress ?? 'unknown';
+      const pending = [...registry.sockets].filter(socket => !socket.authenticated && socket.readyState !== WebSocket.CLOSED);
+      if (pending.filter(socket => socket.admissionSource === source).length >= maxPendingPerSource) return false;
+      if (pending.length >= maxPendingConnections) {
+        // A pool of idle sockets must not lock every new source out. A proof
+        // already undergoing verification keeps its slot until the deadline.
+        const idle = pending.find(socket => !socket.verifyingRegistration);
+        if (!idle) return false;
+        idle.terminate(); registry.sockets.delete(idle);
+      }
+      return true;
+    },
   });
   const { peers, watchers } = registry;
 
@@ -60,7 +82,10 @@ export function createSignalingServer({
   }
 
   function notifyWatchers(address, type) {
-    for (const ws of watchers.get(address) ?? []) send(ws, { type, address });
+    const owner = peers.get(address);
+    for (const ws of watchers.get(address) ?? []) {
+      if (owner?.presenceAllowed?.has(ws.identityAddress)) send(ws, { type, address });
+    }
   }
 
   async function verifyRegistration(address, challenge, publicKeyHex, signatureHex) {
@@ -75,7 +100,9 @@ export function createSignalingServer({
     }
   }
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, request) => {
+    ws.admissionSource = request.socket.remoteAddress ?? 'unknown';
+    ws.presenceAllowed = new Set();
     registry.sockets.add(ws);
     const allowMessage = tokenBucket(messageRate, messageBurst);
     const allowIntroduction = tokenBucket(4, 32);
@@ -104,8 +131,8 @@ export function createSignalingServer({
       return true;
     };
     const registrationTimer = setTimeout(() => {
-      if (!myAddress) ws.close(1008, 'registration timeout');
-    }, CHALLENGE_TTL_MS);
+      if (!myAddress) ws.terminate();
+    }, registrationTimeoutMs);
     registrationTimer.unref?.();
 
     ws.on('pong', () => { alive = true; });
@@ -150,15 +177,15 @@ export function createSignalingServer({
           ws.close(1008, 'invalid address');
           return;
         }
-        if (peers.has(msg.address) && peers.get(msg.address) !== ws) {
-          ws.close(1008, 'address in use');
-          return;
-        }
         if (msg.address.startsWith('peer-')) {
+          if (peers.has(msg.address)) { ws.close(1008, 'address in use'); return; }
+          if (peers.size >= maxConnections) { ws.close(1008, 'capacity'); return; }
           myAddress = msg.address;
+          ws.identityAddress = myAddress;
+          ws.authenticated = true;
           clearTimeout(registrationTimer);
           peers.set(myAddress, ws);
-          send(ws, { type: 'registered', address: myAddress, registryId: registry.id, ...(iceMode ? { iceMode } : {}) });
+          send(ws, { type: 'registered', address: myAddress, registryId: registry.id, presenceProtocol: 'automesh-private-presence-v1', ...(iceMode ? { iceMode } : {}) });
           notifyWatchers(myAddress, 'peer_online');
 
           return;
@@ -177,6 +204,7 @@ export function createSignalingServer({
           return;
         }
         pending.verifying = true;
+        ws.verifyingRegistration = true;
         void verifyRegistration(pending.address, pending.challenge, msg.publicKey, msg.signature)
           .then((valid) => {
             if (!valid || ws.readyState !== WebSocket.OPEN) {
@@ -184,18 +212,22 @@ export function createSignalingServer({
               return;
             }
             pendingRegistration = null;
-            if (peers.has(pending.address)) {
-              ws.close(1008, 'address in use');
+            if (peers.has(pending.address) || peers.size >= maxConnections) {
+              ws.close(1008, peers.has(pending.address) ? 'address in use' : 'capacity');
               return;
             }
             myAddress = pending.address;
+            ws.identityAddress = myAddress;
+            ws.authenticated = true;
+            ws.admissionSource = undefined;
             clearTimeout(registrationTimer);
             peers.set(myAddress, ws);
-            send(ws, { type: 'registered', address: myAddress, registryId: registry.id, courierProtocol: COURIER_PROTOCOL, attachmentProtocol: ATTACHMENT_PROTOCOL, introductionProtocol: INTRODUCTION_PROTOCOL, ...(iceMode ? { iceMode } : {}) });
+            send(ws, { type: 'registered', address: myAddress, registryId: registry.id, presenceProtocol: 'automesh-private-presence-v1', courierProtocol: COURIER_PROTOCOL, attachmentProtocol: ATTACHMENT_PROTOCOL, introductionProtocol: INTRODUCTION_PROTOCOL, ...(iceMode ? { iceMode } : {}) });
             notifyWatchers(myAddress, 'peer_online');
 
           })
-          .catch(() => ws.close(1008, 'invalid registration proof'));
+          .catch(() => ws.close(1008, 'invalid registration proof'))
+          .finally(() => { ws.verifyingRegistration = false; });
         return;
       }
 
@@ -208,16 +240,35 @@ export function createSignalingServer({
         if (!isValidAccountId(myAddress) || !isValidAccountId(msg.to) || msg.to === myAddress ||
             !validIntroductionFrame(msg)) { send(ws, { type: 'error', reason: 'invalid_introduction' }); return; }
         const target = peers.get(msg.to);
-        if (!allowIntroduction() || target?.allowIntroductionReceive && !target.allowIntroductionReceive()) {
+        if (!allowIntroduction()) {
           send(ws, { type: 'introduction_unavailable', address: msg.to, reason: 'introduction_busy' }); return;
         }
-        if (target?.readyState !== WebSocket.OPEN) {
-          send(ws, { type: 'introduction_unavailable', address: msg.to, reason: 'peer_offline' }); return;
-        }
+        // Same acknowledgement whether the target exists, is online, or has
+        // exhausted its receive budget. Only the target may answer an invite.
+        send(ws, { type: 'introduction_accepted', address: msg.to });
+        if (target?.readyState !== WebSocket.OPEN || !target.allowIntroductionReceive()) return;
         // Socket authentication fixes the sender. End-to-end signatures and
         // domain-separated encryption are verified by clients. No disk queue.
         send(target, { type: 'introduction', protocol: INTRODUCTION_PROTOCOL, from: myAddress,
           to: msg.to, kind: msg.kind, ...(msg.kind === 'frame' ? { frame: msg.frame } : {}) });
+        return;
+      }
+      if (msg.type === 'presence_allow' || msg.type === 'presence_revoke') {
+        if (!isValidAddress(msg.to, allowDiagnosticPeers) || msg.to === myAddress) {
+          send(ws, { type: 'error', reason: 'invalid_target' }); return;
+        }
+        if (msg.type === 'presence_revoke') {
+          const wasAllowed = ws.presenceAllowed.delete(msg.to);
+          if (wasAllowed && watchers.get(myAddress)?.has(peers.get(msg.to))) send(peers.get(msg.to), { type: 'peer_offline', address: myAddress });
+        }
+        else {
+          if (ws.presenceAllowed.size >= MAX_WATCHED_PEERS && !ws.presenceAllowed.has(msg.to)) {
+            send(ws, { type: 'error', reason: 'too_many_watched_peers' }); return;
+          }
+          const newlyAllowed = !ws.presenceAllowed.has(msg.to);
+          ws.presenceAllowed.add(msg.to);
+          if (newlyAllowed && watchers.get(myAddress)?.has(peers.get(msg.to))) send(peers.get(msg.to), { type: 'peer_online', address: myAddress });
+        }
         return;
       }
       if (msg.type === 'watch_peer') {
@@ -226,7 +277,7 @@ export function createSignalingServer({
           return;
         }
         if (!watch(msg.to)) return;
-        if (peers.get(msg.to)?.readyState === WebSocket.OPEN) {
+        if (peers.get(msg.to)?.readyState === WebSocket.OPEN && peers.get(msg.to).presenceAllowed.has(myAddress)) {
           send(ws, { type: 'peer_online', address: msg.to });
         }
         return;
@@ -271,7 +322,7 @@ export function createSignalingServer({
         }
         if (!watch(msg.to)) return;
         const target = peers.get(msg.to);
-        if (target?.readyState === WebSocket.OPEN) {
+        if (target?.readyState === WebSocket.OPEN && target.presenceAllowed.has(myAddress)) {
           send(target, { type: 'connect_request', to: msg.to, from: myAddress });
         } else {
           send(ws, { type: 'peer_unavailable', address: msg.to, attemptId: '' });
@@ -312,7 +363,7 @@ export function createSignalingServer({
       if (!watch(msg.to)) return;
 
       const target = peers.get(msg.to);
-      if (!target || target.readyState !== WebSocket.OPEN) {
+      if (!target || target.readyState !== WebSocket.OPEN || !target.presenceAllowed.has(myAddress)) {
         send(ws, { type: 'peer_unavailable', address: msg.to, attemptId: msg.attemptId });
         return;
       }
@@ -344,8 +395,8 @@ export function createSignalingServer({
         if (listeners?.size === 0) watchers.delete(address);
       }
       if (!myAddress || peers.get(myAddress) !== ws) return;
-      peers.delete(myAddress);
       notifyWatchers(myAddress, 'peer_offline');
+      peers.delete(myAddress);
 
     });
 

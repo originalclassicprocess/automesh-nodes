@@ -304,11 +304,19 @@ export class Courier {
             if (this.active && route.ws === ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'register_proof', address: this.address, publicKey: this.publicKey, signature }));
           } else if (msg.type === 'registered' && challenged && msg.address === this.address) {
             if (msg.courierProtocol !== COURIER_PROTOCOL) { route.status = 'relay_outdated'; ws.close(); return; }
-            registered = true; clearTimeout(registrationTimer); route.ready = true; route.attempt = 0; route.status = 'connected'; await this.flush();
+            registered = true; clearTimeout(registrationTimer); route.ready = true; route.attempt = 0; route.status = 'connected';
+            route.privatePresence = msg.presenceProtocol === 'automesh-private-presence-v1'; await this.flush();
           }
           return;
         }
-        if (msg.type === 'peer_online' && route.watched.has(msg.address)) { route.online.add(msg.address); await this.flush(); }
+        if (msg.type === 'peer_online' && route.watched.has(msg.address)) {
+          route.online.add(msg.address);
+          for (const [stamp] of route.lastSent) {
+            const record = this.box.records.get(stamp);
+            if (stamp.endsWith(':'+msg.address) || record && this.decode(record).body.to === msg.address) route.lastSent.delete(stamp);
+          }
+          await this.flush();
+        }
         if (msg.type === 'peer_offline') route.online.delete(msg.address);
         if (msg.type === 'courier_receipt') await this.acceptReceipt(msg);
         if (msg.type === 'courier_file_request') await this.sendFilePart(route, msg);
@@ -352,10 +360,21 @@ export class Courier {
       for (const peer of targets) if (!route.watched.has(peer) && route.watched.size < 256) { route.watched.add(peer); this.send(route, { type: 'watch_peer', to: peer }); }
     }
     let sent = 0;
+    const eligible = (route,job) => allows(route,job.body) && (route.privatePresence || route.online.has(job.body.to));
+    const oldestAttempt = ({job,stamp}) => {
+      const candidates = routes.filter(route => eligible(route,job));
+      return candidates.length ? Math.min(...candidates.map(route => route.lastSent.get(stamp) ?? 0)) : Infinity;
+    };
+    // Retry an old offline prefix only after every queued object has had an
+    // opportunity on each usable route. Stable ties retain original ordering.
+    deliveries.sort((a,b) => oldestAttempt(a)-oldestAttempt(b));
     for (const {record,job,stamp} of deliveries) {
       // Prefer LAN initially. A stale LAN presence must not starve Internet:
       // unacknowledged jobs may try the other route on the next flush.
-      const route = routes.find(route => allows(route,job.body) && route.online.has(job.body.to) &&
+      // Private relays deliberately hide availability until the recipient
+      // permits watching. Delivery must not depend on that metadata: make
+      // bounded opaque attempts and stop only on the existing signed receipt.
+      const route = routes.find(route => eligible(route,job) &&
         Date.now() - (route.lastSent.get(stamp) ?? 0) >= 10000);
       if (!route) continue;
       const hop = await this.sign('hop', { protocol: COURIER_PROTOCOL, courier: this.address, digest: digest(job.body.packet), id: job.body.id });

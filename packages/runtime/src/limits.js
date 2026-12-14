@@ -13,3 +13,18 @@ export function tokenBucket(rate, burst, now = Date.now) {
     return true;
   };
 }
+
+// Bounded source bookkeeping. Sources come from the underlying socket, never
+// forwarding headers; reverse proxies should also enforce limits at ingress.
+export function sourceTokenBucket(rate, burst, now = Date.now, maxSources = 1024) {
+  const sources = new Map();
+  return (source, cost = 1) => {
+    let bucket = sources.get(source);
+    if (!bucket) {
+      if (sources.size >= maxSources) sources.delete(sources.keys().next().value);
+      bucket = tokenBucket(rate, burst, now);
+    }
+    sources.delete(source); sources.set(source, bucket);
+    return bucket(cost);
+  };
+}
