@@ -26,7 +26,8 @@ async function server(options = {}) {
   await once(value, 'listening'); return value;
 }
 async function socket(server, localAddress = '127.0.0.1') {
-  const ws = new WebSocket(`ws://127.0.0.1:${server.address().port}`, { localAddress });
+  const host=localAddress==='::1'?'[::1]':'127.0.0.1';
+  const ws = new WebSocket(`ws://${host}:${server.address().port}`, { localAddress });
   sockets.push(ws); ws.on('error', () => {}); await once(ws, 'open'); return ws;
 }
 function receive(ws, predicate) {
@@ -110,23 +111,25 @@ test('a private relay retries fairly beyond one batch and stops after every sign
 });
 
 test('idle sockets do not spend authenticated capacity and a fresh source can enter a full pending pool', async () => {
-  const srv = await server({ maxConnections: 2, maxPendingConnections: 2, maxPendingPerSource: 1 });
-  const first = await socket(srv), second = await socket(srv, '127.0.0.2'), closed = once(first, 'close');
-  const newcomer = await socket(srv, '127.0.0.3'); await closed;
+  // macOS does not provision additional 127/8 aliases. Exercise two real
+  // independent socket sources using IPv4 and IPv6 loopback on every OS.
+  const srv = await server({ host:'::', maxConnections: 2, maxPendingConnections: 2, maxPendingPerSource: 2 });
+  const first = await socket(srv), second = await socket(srv), closed = once(first, 'close');
+  const newcomer = await socket(srv, '::1'); await closed;
   const who = await identity(); await register(newcomer, who);
   assert.equal(newcomer.readyState, WebSocket.OPEN); assert.equal(second.readyState, WebSocket.OPEN);
-  const another = await socket(srv, '127.0.0.4'); await register(another, await identity());
+  const another = await socket(srv); await register(another, await identity());
   assert.equal(newcomer.readyState, WebSocket.OPEN);
 });
 
 test('per-source pending quota refuses an idle flood while preserving registered sessions and other sources', async () => {
-  const srv = await server({ maxConnections: 3, maxPendingPerSource: 1 });
-  const good = await socket(srv, '127.0.0.2'); await register(good, await identity());
+  const srv = await server({ host:'::', maxConnections: 3, maxPendingPerSource: 1 });
+  const good = await socket(srv, '::1'); await register(good, await identity());
   await socket(srv);
   const blocked = new WebSocket(`ws://127.0.0.1:${srv.address().port}`, { headers: { 'X-Forwarded-For': '203.0.113.8' } });
   sockets.push(blocked); blocked.on('error', () => {}); const [, response] = await once(blocked, 'unexpected-response');
   assert.equal(response.statusCode, 401); response.destroy(); blocked.terminate();
-  const next = await socket(srv, '127.0.0.3'); await register(next, await identity());
+  const next = await socket(srv, '::1'); await register(next, await identity());
   assert.equal(good.readyState, WebSocket.OPEN);
 });
 
