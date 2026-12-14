@@ -14,6 +14,9 @@ const key = id => {
   return id.replaceAll('-', '');
 };
 export const GROUP_RECEIPT_RETENTION = 7 * 86400000;
+// V2 author proofs plus both receipt types for nine recipients can exceed
+// 64 KiB even after the ciphertext is removed. Keep the read/write bound equal.
+export const GROUP_QUEUE_MAX_RECORD_BYTES = 512 * 1024;
 
 // One ciphertext + small recipient signatures/receipts, never one payload per
 // recipient. File parts live once in the common attachment store as well.
@@ -29,7 +32,7 @@ export class DiskGroupQueue {
       if (/^\.pending-[a-f0-9]{32}$/.test(name)) { await unlink(join(this.directory,name)); continue; }
       if (!/^[a-f0-9]{32}\.json$/.test(name) || this.records.size >= 3000) throw Error('corrupt_group_queue');
       const info = await lstat(join(this.directory,name));
-      if (!info.isFile() || info.isSymbolicLink() || info.size > 64 * 1024) throw Error('corrupt_group_queue');
+      if (!info.isFile() || info.isSymbolicLink() || info.size > GROUP_QUEUE_MAX_RECORD_BYTES) throw Error('corrupt_group_queue');
       const r = JSON.parse(await readFile(join(this.directory,name),'utf8'));
       if (r.version !== 1 || key(r.id) !== name.slice(0,-5) || !['uploading','stored','acknowledged','expired','canceled'].includes(r.status) ||
           !Number.isSafeInteger(r.createdAt) || !Number.isSafeInteger(r.expiresAt) || !r.receipts || typeof r.receipts !== 'object' || Array.isArray(r.receipts)) throw Error('corrupt_group_queue');
@@ -65,6 +68,7 @@ export class DiskGroupQueue {
       ownFiles:live.filter(r=>r.seal.body.attachment&&r.seal.body.author===r.owner).length,relayedFiles:live.filter(r=>r.seal.body.attachment&&r.seal.body.author!==r.owner).length };
   }
   async write(r) {
+    if (bytes(r) > GROUP_QUEUE_MAX_RECORD_BYTES) throw Error('group_queue_record_limit');
     try { await writeAtomic(this.directory,`${key(r.id)}.json`,r); }
     catch (error) { this.failed=true; throw error; }
     this.records.set(key(r.id),r);

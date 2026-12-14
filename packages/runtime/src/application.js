@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createSignalingServer, createSignalingRegistry } from './signaling.js';
 import {RECIPIENT_INBOX_PATHS,validateRecipientGrant} from '../../protocol/src/recipient-inbox.js';
 import {verifyCourierSignature} from './courier.js';
-import { tokenBucket } from './limits.js';
+import { tokenBucket, sourceTokenBucket } from './limits.js';
 import { isValidAccountId } from '../../protocol/src/bech32m.js';
 import { NODE_PROTOCOL, MAILBOX_PROTOCOL } from '../../protocol/src/protocol.js';
 import { NodeAuth, equalToken } from './auth.js';
@@ -114,7 +114,9 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
   const registry = createSignalingRegistry();
   const publicServers = [], signalingServers = [];
   let pairCode = randomBytes(16).toString('hex'), pairExpires = now() + 10 * 60_000;
-  const allowRequest = tokenBucket(30, 60, now);
+  const allowRequest = sourceTokenBucket(30, 60, now);
+  const allowChallenge = sourceTokenBucket(30, 60, now);
+  const allowChallengeBytes = sourceTokenBucket(32 * 1024, 64 * 1024, now);
   const allowBytes = tokenBucket(256 * 1024, 512 * 1024, now);
   const allowStateBytes = tokenBucket(1024 * 1024, 4 * 1024 * 1024, now);
   const allowFileBytes = tokenBucket(2 * 1024 * 1024, 4 * 1024 * 1024, now);
@@ -167,7 +169,9 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
         // Keep an explicit list and the exact approved Origin, never a wildcard.
         response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Automesh-Proof, Cache-Control, Pragma, Accept, Accept-Language, Content-Language');
       }
-      if (!allowRequest()) { json(response, 429, { error: 'rate_limit' }); return; }
+      // Anonymous challenge traffic cannot spend the useful-operation budget.
+      const source = request.socket.remoteAddress ?? 'unknown';
+      if (!(request.url === '/node/challenge' ? allowChallenge(source) : allowRequest(source))) { json(response, 429, { error: 'rate_limit' }); return; }
       if (request.method === 'OPTIONS') { response.writeHead(204); response.end(); return; }
       if (panel && await panel.handle(request, response, { nodeId: state.value.nodeId, status: statusValue, invite: () => serialize(invite), remove: removeMember })) return;
       if (request.method === 'GET' && request.url === '/node/info') {
@@ -186,7 +190,7 @@ export async function createHomeNode({ directory, tls, origins, hosts, adminToke
         json(response, 404, { error: 'not_found' }); return;
       }
       if (request.headers['content-type'] !== 'application/json') { json(response, 415, { error: 'json_required' }); return; }
-      const bytes = await readBody(request, request.url === '/outbox/file/part' ? allowFileBytes : GROUP_STATE_PATHS.includes(request.url)||DEVICE_PATHS.includes(request.url) ? allowStateBytes : allowBytes, GROUP_STATE_PATHS.includes(request.url) ? 3*1024*1024 : DEVICE_PATHS.includes(request.url) ? 512*1024 : BODY_LIMIT); const body = JSON.parse(bytes.toString('utf8'));
+      const bytes = await readBody(request, request.url === '/node/challenge' ? cost => allowChallengeBytes(source, cost) : request.url === '/outbox/file/part' ? allowFileBytes : GROUP_STATE_PATHS.includes(request.url)||DEVICE_PATHS.includes(request.url) ? allowStateBytes : allowBytes, request.url === '/node/challenge' ? 2048 : GROUP_STATE_PATHS.includes(request.url) ? 3*1024*1024 : DEVICE_PATHS.includes(request.url) ? 512*1024 : BODY_LIMIT); const body = JSON.parse(bytes.toString('utf8'));
       if (request.url === '/node/challenge') { json(response, 200, auth.issue(body)); return; }
       const proofHeader = request.headers['x-automesh-proof'];
       if (typeof proofHeader !== 'string' || proofHeader.length > 16384) throw new Error('unauthorized');

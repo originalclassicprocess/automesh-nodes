@@ -112,6 +112,9 @@ test('managed node preserves mailbox and signed file delivery through private Un
   const ws = new WebSocket(`ws+unix://${f.frontend}:/signal`, { headers: { Host: 'node.example.test', Origin: 'https://automesh.space' } }); sockets.push(ws);
   const messages = []; ws.on('message', async raw => {
     const msg = JSON.parse(raw.toString()); messages.push(msg);
+    // This fixture explicitly trusts its configured courier for delivery.
+    // Unrelated peers remain covered by the private-presence denial tests.
+    if (msg.type === 'registered') ws.send(JSON.stringify({ type:'presence_allow', to:restarted.node.courier.address }));
     if (msg.type === 'register_challenge') ws.send(JSON.stringify({ type: 'register_proof', address: bob.address, publicKey: bob.publicKey,
       signature: Buffer.from(await webcrypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, bob.keys.privateKey, registrationProofBytes(bob.address, msg.challenge))).toString('hex') }));
   });
