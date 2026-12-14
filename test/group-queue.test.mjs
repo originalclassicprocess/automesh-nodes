@@ -1,6 +1,6 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -11,13 +11,17 @@ import { GROUP_QUEUE_PROTOCOL, groupQueueId, groupQueueBody } from '../packages/
 import { courierBytes, nodeProofBytes, ATTACHMENT_PROTOCOL, ATTACHMENT_CHUNK_BYTES, COURIER_PROTOCOL } from '../packages/protocol/src/index.js';
 import { identity, protector, job } from './fixtures.mjs';
 import {groupWakeEvent} from '../packages/runtime/src/notification-wakes.js';
+import {createPqNodeIdentity} from '../packages/runtime/src/pq-identity.js';
+import {accountIdFromPublicKey} from '../packages/protocol/src/account-id.js';
+import {GROUP_QUEUE_MAX_RECORD_BYTES} from '../packages/runtime/src/group-queue.js';
 const roots=[], services=[];
 afterEach(async()=>{for(const c of services.splice(0))await c.close();for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
-const sign=async(who,purpose,body)=>({body,publicKey:who.publicKey,signature:Buffer.from(await webcrypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},who.keys.privateKey,courierBytes(purpose,body))).toString('hex')});
+const signBytes=(who,data)=>who.signBytes?who.signBytes(data):webcrypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},who.keys.privateKey,data);
+const sign=async(who,purpose,body)=>({body,publicKey:who.publicKey,signature:Buffer.from(await signBytes(who,courierBytes(purpose,body))).toString('hex')});
 async function directory(){const root=await mkdtemp(join(tmpdir(),'automesh-group-queue-'));roots.push(root);return root;}
-async function batch(node,accounts,{file=false,owner=accounts[0],expiresAt=Date.now()+60000,group=crypto.randomUUID(),sequence=1}={}) {
-  const packet=randomBytes(256).toString('base64url'),part=file?randomBytes(80):undefined;
+async function batch(node,accounts,{file=false,owner=accounts[0],expiresAt=Date.now()+60000,group=crypto.randomUUID(),sequence=1,packetBytes=256}={}) {
+  const packet=randomBytes(packetBytes).toString('base64url'),part=file?randomBytes(80):undefined;
   const attachment=part?{protocol:ATTACHMENT_PROTOCOL,id:randomBytes(16).toString('hex'),size:64,chunks:1,chunkBytes:ATTACHMENT_CHUNK_BYTES,bytes:80,digest:hash(part)}:undefined;
   const seal=await sign(accounts[0],'group-object',{protocol:GROUP_QUEUE_PROTOCOL,group,message:crypto.randomUUID(),
     author:accounts[0].address,hash:hash(Buffer.from(packet,'base64url')),epoch:1,sequence,members:accounts.map(a=>a.address),expiresAt,lanOnly:false,...attachment?{attachment}:{}});
@@ -29,9 +33,51 @@ async function receipt(owner,peer,b){return JSON.stringify(await sign(peer,'rece
 async function directReceipt(peer,seal,state=seal.body.attachment?'saved':'received'){
   const body={hash:seal.body.hash,by:peer.address,state};
   const data=Buffer.from(JSON.stringify(['Automesh group receipt v1',seal.body.group,body.hash,body.by,body.state]));
-  return {...body,publicKey:Buffer.from(peer.publicKey,'hex').toString('base64'),signature:Buffer.from(await webcrypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},peer.keys.privateKey,data)).toString('base64')};
+  return {...body,publicKey:Buffer.from(peer.publicKey,'hex').toString('base64'),signature:Buffer.from(await signBytes(peer,data)).toString('base64')};
 }
 async function courier(options={}){const c=await new Courier(await directory(),{maxBytes:64*1024*1024,secretProtector:protector(),localInternetEnabled:true,...options}).initialize();services.push(c);return c;}
+
+async function pqAccount(){
+  const identity=await createPqNodeIdentity(randomBytes(32));
+  return {publicKey:Buffer.from(identity.publicKey).toString('hex'),address:await accountIdFromPublicKey(identity.publicKey,webcrypto.subtle),signBytes:data=>identity.sign(data),close:()=>identity.close()};
+}
+test('V2 terminal records exceeding 64 KiB survive restart with both authenticated receipt types intact',async()=>{
+  const protect=protector(),c=await courier({secretProtector:protect}),users=await Promise.all(Array.from({length:4},pqAccount));
+  try{
+    const {value}=await batch(c,users);await c.groups.start(users[0].address,value);
+    for(const peer of users.slice(1))await c.groups.acknowledge(peer.address,value.id,await receipt(users[0],peer,value));
+    await c.groups.recordDirect(users[0].address,value.id,await Promise.all(users.slice(1).map(peer=>directReceipt(peer,value.seal))));
+    const file=join(c.groups.directory,value.id.replaceAll('-','')+'.json'),disk=await readFile(file);
+    assert.ok(disk.length>64*1024);assert.ok(disk.length<GROUP_QUEUE_MAX_RECORD_BYTES);
+    await c.close();services.splice(services.indexOf(c),1);
+    const reopened=await new Courier(c.directory,{maxBytes:64*1024*1024,secretProtector:protect}).initialize();services.push(reopened);
+    const status=await reopened.groups.start(users[0].address,value);
+    assert.equal(status.status,'acknowledged');assert.equal(Object.keys(status.receipts).length,3);assert.equal(Object.keys(status.directReceipts).length,3);
+    assert.equal(reopened.groups.stats().messages,0);assert.equal((await reopened.inbox(users[1].address,{},'internet')).deliveries.length,0);
+    // Raising the byte bound does not weaken proof verification on disk.
+    await reopened.close();services.splice(services.indexOf(reopened),1);
+    const tampered=JSON.parse(disk.toString()),peer=users[1].address,proof=JSON.parse(tampered.receipts[peer]);
+    proof.signature=proof.signature.slice(0,-2)+(proof.signature.endsWith('00')?'01':'00');tampered.receipts[peer]=JSON.stringify(proof);
+    await writeFile(file,JSON.stringify(tampered));
+    await assert.rejects(new Courier(c.directory,{maxBytes:64*1024*1024,secretProtector:protect}).initialize(),/invalid_courier_signature/);
+  }finally{for(const user of users)user.close();}
+});
+
+test('a full V2 group batch remains readable after restart and oversized records are still rejected',async()=>{
+  const protect=protector(),c=await courier({secretProtector:protect}),users=await Promise.all(Array.from({length:10},pqAccount));
+  try{
+    const {value}=await batch(c,users,{packetBytes:60*1024});await c.groups.start(users[0].address,value);
+    const file=join(c.groups.directory,value.id.replaceAll('-','')+'.json');assert.ok((await readFile(file)).length>64*1024);
+    await c.close();services.splice(services.indexOf(c),1);
+    const reopened=await new Courier(c.directory,{maxBytes:64*1024*1024,secretProtector:protect}).initialize();services.push(reopened);
+    assert.equal((await reopened.inbox(users[9].address,{},'internet')).deliveries.length,1);
+    await assert.rejects(reopened.groups.write({id:value.id,padding:'x'.repeat(GROUP_QUEUE_MAX_RECORD_BYTES)}),/group_queue_record_limit/);
+    assert.equal((await reopened.groups.start(users[0].address,value)).status,'stored');
+    await reopened.close();services.splice(services.indexOf(reopened),1);
+    await writeFile(file,' '.repeat(GROUP_QUEUE_MAX_RECORD_BYTES+1));
+    await assert.rejects(new Courier(c.directory,{maxBytes:64*1024*1024,secretProtector:protect}).initialize(),/corrupt_group_queue/);
+  }finally{for(const user of users)user.close();}
+});
 
 test('one disk copy and one quota slot serve nine independently authenticated recipients, survive restart and delete on the last ACK',async()=>{
   const protect=protector(),c=await courier({secretProtector:protect}),accounts=await Promise.all(Array.from({length:10},identity));

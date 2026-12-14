@@ -1,3 +1,10 @@
+# 0.5.3 — V2 queue recovery and private peer admission
+
+- Restore startup with large authenticated V2 group receipts.
+- Stateless challenge admission, bounded pending sockets and private presence.
+- Pair with Automesh 0.6.4; preserve keys, queued messages and pairings.
+- See docs/RELEASE_0_5_3.md.
+
 # 0.5.1 — Existing node identities upgrade to V2
 
 - Signed one-way continuity, compact protected keys, encrypted recovery/backup,
